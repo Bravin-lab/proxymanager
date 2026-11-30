@@ -27,6 +27,14 @@ EXPIRY_FILE="$CONFIG_DIR/expiry.list"        # format: user:expiry_epoch
 EXPIRY_LOG="$LOG_DIR/expiry.log"
 EXPIRY_CRON="/etc/cron.d/proxymanager-expiry"
 EXPIRY_EPOCH=0                               # result of prompt_expiry (0 = never)
+WEBMGR_DIR="/opt/proxymanager-web"
+WEBMGR_ENV="/etc/default/proxymanager-web"
+WEBMGR_SVC="proxymanager-web"
+WEBMGR_NGINX="/etc/nginx/sites-available/proxymanager-web"
+WEBMGR_NGINX_LINK="/etc/nginx/sites-enabled/proxymanager-web"
+WEBMGR_PORT=8090
+TGBOT_ENV="/etc/default/proxymanager-tg"
+TGBOT_SVC="proxymanager-tg"
 
 # ── Default ports ─────────────────────────────────────────────
 HTTP_PORT=3128
@@ -387,6 +395,9 @@ sub_proxy() { _menu_screen sub_proxy "PROXY MANAGEMENT" "$K_PUR" "Back to main m
     "Whitelist IP (no-auth access)|whitelist_ip" \
     "Export Proxy List|export_proxies" \
     "Test Proxy Connectivity|test_proxy" \
+    "Install Web/TG Account Manager|install_web_tg_manager" \
+    "Web/TG Manager Status|web_tg_status" \
+    "Uninstall Web/TG Account Manager|uninstall_web_tg_manager" \
     "Uninstall All Proxies|uninstall_all"; }
 
 sub_leakproof() { _menu_screen sub_leakproof "LEAKPROOF HARDENING" "$K_PNK" "Back to main menu" main_menu \
@@ -1220,7 +1231,7 @@ _build_3proxy() {
             git clone --depth 1 https://github.com/3proxy/3proxy.git "$WORKDIR/3proxy-src" \
             >> "$LOG_DIR/install.log" 2>&1 \
             && cd "$WORKDIR/3proxy-src" \
-            || { log_err "Could not download 3proxy source"; cd /; rm -rf "$WORKDIR"; return 1; }
+            || { log_err "Could not download 3proxy source"; cd /; rm -rf "$WORKDIR"; return
     else
         log_info "Downloading 3proxy $LATEST_TAG ..."
         local DL_URL="https://github.com/3proxy/3proxy/archive/refs/tags/${LATEST_TAG}.tar.gz"
@@ -1985,6 +1996,665 @@ test_proxy() {
     [[ -n "$result" ]] && echo -e "${GREEN}  ✔ 3proxy SOCKS5 OK — Exit IP: $result${RESET}" \
                        || echo -e "${RED}  ✗ 3proxy SOCKS5 FAILED${RESET}"
 
+    press_enter
+}
+
+# ══════════════════════════════════════════════════════════════
+#  WEB / TG ACCOUNT MANAGER
+# ══════════════════════════════════════════════════════════════
+write_webmgr_app() {
+    mkdir -p "$WEBMGR_DIR"
+    cat > "$WEBMGR_DIR/app.py" <<'PYEOF'
+#!/usr/bin/env python3
+import hmac
+import os
+import re
+import time
+import hashlib
+import subprocess
+from pathlib import Path
+from flask import Flask, request, redirect, render_template_string, session, jsonify
+
+APP = Flask(__name__)
+APP.secret_key = os.environ.get("PM_SECRET_KEY", "change-me")
+
+CONFIG_DIR = Path("/etc/proxymanager")
+USERS_FILE = CONFIG_DIR / "users.list"
+EXPIRY_FILE = CONFIG_DIR / "expiry.list"
+SETTINGS_FILE = CONFIG_DIR / "settings.conf"
+SQUID_PASSWD = Path("/etc/squid/squid_passwd")
+PROXY3_USERS = Path("/etc/3proxy/users.cfg")
+
+
+def run(cmd):
+    return subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def ok_auth() -> bool:
+    admin = os.environ.get("ADMIN_USER", "admin")
+    passwd = os.environ.get("ADMIN_PASS", "admin")
+    return hmac.compare_digest(session.get("u", ""), admin) and hmac.compare_digest(session.get("p", ""), passwd)
+
+
+def require_login():
+    if not ok_auth():
+        return redirect("/login")
+    return None
+
+
+def get_ports():
+    ports = {
+        "HTTP_PORT": "3128",
+        "SOCKS5_PORT": "1080",
+        "PROXY3_HTTP": "8080",
+        "PROXY3_SOCKS": "1081",
+    }
+    if SETTINGS_FILE.exists():
+        for line in SETTINGS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k == "squid_http":
+                ports["HTTP_PORT"] = v
+            elif k == "dante_socks5":
+                ports["SOCKS5_PORT"] = v
+            elif k == "proxy3_http":
+                ports["PROXY3_HTTP"] = v
+            elif k == "proxy3_socks":
+                ports["PROXY3_SOCKS"] = v
+    return ports
+
+
+def valid_user(u: str) -> bool:
+    return re.match(r"^[A-Za-z0-9._-]{3,32}$", u or "") is not None
+
+
+def valid_pass(p: str) -> bool:
+    return re.match(r"^[A-Za-z0-9@#$%._-]{4,64}$", p or "") is not None
+
+
+def ensure_files():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not USERS_FILE.exists():
+        USERS_FILE.touch(mode=0o600)
+    if not EXPIRY_FILE.exists():
+        EXPIRY_FILE.touch(mode=0o600)
+
+
+def set_expiry(user: str, days: int):
+    now = int(time.time())
+    exp = 0 if days <= 0 else now + (days * 86400)
+    rows = []
+    if EXPIRY_FILE.exists():
+        for line in EXPIRY_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip() or ":" not in line:
+                continue
+            u, e = line.split(":", 1)
+            if u != user:
+                rows.append(f"{u}:{e}")
+    if exp > 0:
+        rows.append(f"{user}:{exp}")
+    EXPIRY_FILE.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
+
+
+def save_user_record(user: str, password: str, ptype: str):
+    keep = []
+    if USERS_FILE.exists():
+        for line in USERS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.startswith(f"{user}:"):
+                keep.append(line)
+    keep.append(f"{user}:{password}:{ptype}:{time.strftime('%Y-%m-%d %H:%M:%S')}")
+    USERS_FILE.write_text("\n".join(keep) + "\n", encoding="utf-8")
+
+
+def add_squid(user: str, password: str):
+    if SQUID_PASSWD.exists():
+        run(["htpasswd", "-b", str(SQUID_PASSWD), user, password])
+        run(["systemctl", "reload", "squid"])
+
+
+def add_dante(user: str, password: str):
+    if run(["id", user]).returncode != 0:
+        run(["useradd", "-r", "-s", "/bin/false", "-M", user])
+    subprocess.run(["chpasswd"], input=f"{user}:{password}\n", check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def add_3proxy(user: str, password: str):
+    PROXY3_USERS.parent.mkdir(parents=True, exist_ok=True)
+    if not PROXY3_USERS.exists():
+        PROXY3_USERS.touch(mode=0o600)
+    old = []
+    for line in PROXY3_USERS.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not line.startswith(f"{user}:"):
+            old.append(line)
+    h = hashlib.md5(f"{user}:3proxy:{password}".encode("utf-8")).hexdigest()
+    old.append(f"{user}:CL5:{h}")
+    PROXY3_USERS.write_text("\n".join(old) + "\n", encoding="utf-8")
+    run(["systemctl", "reload", "3proxy"])
+
+
+def delete_user_everywhere(user: str):
+    if SQUID_PASSWD.exists():
+        run(["htpasswd", "-D", str(SQUID_PASSWD), user])
+    if run(["id", user]).returncode == 0:
+        run(["userdel", user])
+    if PROXY3_USERS.exists():
+        keep = [ln for ln in PROXY3_USERS.read_text(encoding="utf-8", errors="ignore").splitlines() if not ln.startswith(f"{user}:")]
+        PROXY3_USERS.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
+    if USERS_FILE.exists():
+        keep = [ln for ln in USERS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines() if not ln.startswith(f"{user}:")]
+        USERS_FILE.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
+    set_expiry(user, 0)
+    run(["systemctl", "reload", "squid"])
+    run(["systemctl", "reload", "3proxy"])
+
+
+def list_users():
+    rows = []
+    if USERS_FILE.exists():
+        for line in USERS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            p = line.split(":", 3)
+            if len(p) >= 4:
+                rows.append({"user": p[0], "pass": p[1], "type": p[2], "created": p[3]})
+    return rows
+
+
+def create_account(user: str, password: str, ptype: str, days: int):
+    if not valid_user(user):
+        return False, "Invalid username. Allowed: A-Z a-z 0-9 . _ - (3..32 chars)"
+    if not password:
+        return False, "Password cannot be empty"
+    if not valid_pass(password):
+        return False, "Invalid password. Allowed chars: A-Z a-z 0-9 @ # $ % . _ - (4..64 chars)"
+    ptype = (ptype or "all").lower()
+    if ptype not in {"squid", "dante", "3proxy", "all"}:
+        return False, "Invalid proxy type"
+
+    ensure_files()
+    if ptype in {"squid", "all"}:
+        add_squid(user, password)
+    if ptype in {"dante", "all"}:
+        add_dante(user, password)
+    if ptype in {"3proxy", "all"}:
+        add_3proxy(user, password)
+    save_user_record(user, password, ptype)
+    set_expiry(user, days)
+    return True, "Account created"
+
+
+LOGIN_HTML = """
+<!doctype html>
+<html><head><meta charset=\"utf-8\"><title>Proxy Manager Login</title>
+<style>body{font-family:Arial,sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;height:100vh;margin:0}.box{background:#1e293b;padding:24px;border-radius:12px;width:320px}input{width:100%;margin:8px 0;padding:10px;border-radius:8px;border:1px solid #334155;background:#0b1220;color:#e2e8f0}button{width:100%;padding:10px;border:0;border-radius:8px;background:#22c55e;color:#052e16;font-weight:bold}.e{color:#fca5a5}</style></head>
+<body><form class=\"box\" method=\"post\"><h2>Proxy Manager</h2>{% if err %}<div class=\"e\">{{err}}</div>{% endif %}<input name=\"user\" placeholder=\"Admin user\"><input type=\"password\" name=\"pass\" placeholder=\"Admin password\"><button>Sign in</button></form></body></html>
+"""
+
+
+DASH_HTML = """
+<!doctype html>
+<html><head><meta charset=\"utf-8\"><title>Proxy Manager Web</title>
+<style>body{font-family:Arial,sans-serif;margin:0;background:#020617;color:#e2e8f0}.wrap{max-width:980px;margin:24px auto;padding:0 12px}.card{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:16px;margin-bottom:16px}input,select{padding:9px;border-radius:8px;border:1px solid #374151;background:#030712;color:#e5e7eb}button{padding:9px 14px;border:0;border-radius:8px;background:#22c55e;color:#052e16;font-weight:bold}table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #1f2937;padding:8px;text-align:left}.danger{background:#ef4444;color:#fff}.row{display:flex;gap:8px;flex-wrap:wrap}</style></head>
+<body><div class=\"wrap\"><div class=\"card\"><h2>Proxy Manager Web</h2><div>Ports: HTTP {{ports.HTTP_PORT}}, SOCKS5 {{ports.SOCKS5_PORT}}, 3proxy HTTP {{ports.PROXY3_HTTP}}, 3proxy SOCKS {{ports.PROXY3_SOCKS}}</div><div><a href=\"/logout\" style=\"color:#93c5fd\">Logout</a></div></div>
+<div class=\"card\"><h3>Create account</h3>{% if msg %}<div>{{msg}}</div>{% endif %}<form method=\"post\" action=\"/create\" class=\"row\"><input name=\"user\" placeholder=\"username\" required><input name=\"pass\" placeholder=\"password\" required><select name=\"ptype\"><option value=\"all\">all</option><option value=\"squid\">squid</option><option value=\"dante\">dante</option><option value=\"3proxy\">3proxy</option></select><input name=\"days\" placeholder=\"expiry days (0=never)\" value=\"0\"><button>Create</button></form></div>
+<div class=\"card\"><h3>Current users</h3><table><tr><th>User</th><th>Password</th><th>Type</th><th>Created</th><th>Action</th></tr>{% for u in users %}<tr><td>{{u.user}}</td><td>{{u.pass}}</td><td>{{u.type}}</td><td>{{u.created}}</td><td><form method=\"post\" action=\"/delete\" onsubmit=\"return confirm('Delete '+ '{{u.user}}' + '?')\"><input type=\"hidden\" name=\"user\" value=\"{{u.user}}\"><button class=\"danger\">Delete</button></form></td></tr>{% endfor %}</table></div></div></body></html>
+"""
+
+
+@APP.route("/login", methods=["GET", "POST"])
+def login():
+    err = ""
+    if request.method == "POST":
+        u = request.form.get("user", "")
+        p = request.form.get("pass", "")
+        au = os.environ.get("ADMIN_USER", "admin")
+        ap = os.environ.get("ADMIN_PASS", "admin")
+        if hmac.compare_digest(u, au) and hmac.compare_digest(p, ap):
+            session["u"] = u
+            session["p"] = p
+            return redirect("/")
+        err = "Invalid credentials"
+    return render_template_string(LOGIN_HTML, err=err)
+
+
+@APP.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
+
+
+@APP.route("/")
+def index():
+    nxt = require_login()
+    if nxt:
+        return nxt
+    return render_template_string(DASH_HTML, users=list_users(), ports=get_ports(), msg=request.args.get("msg", ""))
+
+
+@APP.route("/create", methods=["POST"])
+def create():
+    nxt = require_login()
+    if nxt:
+        return nxt
+    user = request.form.get("user", "").strip()
+    password = request.form.get("pass", "").strip()
+    ptype = request.form.get("ptype", "all").strip()
+    try:
+        days = int(request.form.get("days", "0").strip() or "0")
+    except Exception:
+        days = 0
+    success, message = create_account(user, password, ptype, days)
+    return redirect(f"/?msg={message}")
+
+
+@APP.route("/delete", methods=["POST"])
+def delete():
+    nxt = require_login()
+    if nxt:
+        return nxt
+    user = request.form.get("user", "").strip()
+    if valid_user(user):
+        delete_user_everywhere(user)
+    return redirect("/?msg=User deleted")
+
+
+def check_api():
+    token = request.headers.get("X-API-Token", "")
+    return hmac.compare_digest(token, os.environ.get("API_TOKEN", ""))
+
+
+@APP.route("/api/create_user", methods=["POST"])
+def api_create_user():
+    if not check_api():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    data = request.get_json(silent=True) or {}
+    ok, msg = create_account(str(data.get("user", "")).strip(), str(data.get("pass", "")).strip(), str(data.get("type", "all")).strip(), int(data.get("days", 0) or 0))
+    return jsonify({"ok": ok, "message": msg})
+
+
+@APP.route("/api/delete_user", methods=["POST"])
+def api_delete_user():
+    if not check_api():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    data = request.get_json(silent=True) or {}
+    user = str(data.get("user", "")).strip()
+    if not valid_user(user):
+        return jsonify({"ok": False, "error": "invalid username"}), 400
+    delete_user_everywhere(user)
+    return jsonify({"ok": True, "message": "user deleted"})
+
+
+@APP.route("/api/list_users", methods=["GET"])
+def api_list_users():
+    if not check_api():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    return jsonify({"ok": True, "users": list_users()})
+
+
+if __name__ == "__main__":
+    APP.run(host="127.0.0.1", port=int(os.environ.get("PM_WEB_PORT", "8090")))
+PYEOF
+    chmod 750 "$WEBMGR_DIR/app.py"
+}
+
+write_tg_bot() {
+    cat > "$WEBMGR_DIR/tg_bot.py" <<'PYEOF'
+#!/usr/bin/env python3
+import os
+import time
+import requests
+
+BOT = os.environ.get("TG_BOT_TOKEN", "").strip()
+API = f"https://api.telegram.org/bot{BOT}"
+WEB = os.environ.get("PM_WEB_URL", "http://127.0.0.1:8090").rstrip("/")
+TOKEN = os.environ.get("PM_API_TOKEN", "").strip()
+CHAT_ALLOW = os.environ.get("TG_CHAT_ALLOW", "").strip()
+
+
+def send(chat_id, text):
+    requests.post(f"{API}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=20)
+
+
+def allowed(chat_id):
+    if not CHAT_ALLOW:
+        return True
+    return str(chat_id) in [c.strip() for c in CHAT_ALLOW.split(",") if c.strip()]
+
+
+def call_api(path, payload=None, method="POST"):
+    headers = {"X-API-Token": TOKEN}
+    if method == "GET":
+        return requests.get(f"{WEB}{path}", headers=headers, timeout=30)
+    return requests.post(f"{WEB}{path}", headers=headers, json=payload or {}, timeout=30)
+
+
+def handle(chat_id, text):
+    if not allowed(chat_id):
+        send(chat_id, "Not allowed")
+        return
+
+    parts = text.strip().split()
+    if not parts:
+        return
+    cmd = parts[0].lower()
+
+    if cmd == "/start" or cmd == "/help":
+        send(chat_id, "Commands:\n/add user pass [all|squid|dante|3proxy] [days]\n/del user\n/list")
+        return
+
+    if cmd == "/add":
+        if len(parts) < 3:
+            send(chat_id, "Usage: /add user pass [type] [days]")
+            return
+        user = parts[1]
+        password = parts[2]
+        ptype = parts[3] if len(parts) >= 4 else "all"
+        days = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
+        r = call_api("/api/create_user", {"user": user, "pass": password, "type": ptype, "days": days})
+        try:
+            j = r.json()
+            send(chat_id, j.get("message", "done") if j.get("ok") else f"Error: {j.get('error', j.get('message', 'failed'))}")
+        except Exception:
+            send(chat_id, "API error")
+        return
+
+    if cmd == "/del":
+        if len(parts) < 2:
+            send(chat_id, "Usage: /del user")
+            return
+        r = call_api("/api/delete_user", {"user": parts[1]})
+        try:
+            j = r.json()
+            send(chat_id, j.get("message", "done") if j.get("ok") else f"Error: {j.get('error', 'failed')}")
+        except Exception:
+            send(chat_id, "API error")
+        return
+
+    if cmd == "/list":
+        r = call_api("/api/list_users", method="GET")
+        try:
+            j = r.json()
+            if not j.get("ok"):
+                send(chat_id, "API auth failed")
+                return
+            users = j.get("users", [])
+            if not users:
+                send(chat_id, "No users")
+                return
+            lines = [f"{u.get('user')} | {u.get('type')}" for u in users[:40]]
+            send(chat_id, "Users:\n" + "\n".join(lines))
+        except Exception:
+            send(chat_id, "API error")
+        return
+
+    send(chat_id, "Unknown command. Use /help")
+
+
+def main():
+    if not BOT or not TOKEN:
+        while True:
+            time.sleep(60)
+    offset = 0
+    while True:
+        try:
+            r = requests.get(f"{API}/getUpdates", params={"timeout": 50, "offset": offset}, timeout=70)
+            data = r.json()
+            for item in data.get("result", []):
+                offset = item["update_id"] + 1
+                msg = item.get("message", {})
+                chat_id = msg.get("chat", {}).get("id")
+                text = msg.get("text", "")
+                if chat_id and text:
+                    handle(chat_id, text)
+        except Exception:
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+    chmod 750 "$WEBMGR_DIR/tg_bot.py"
+}
+
+install_web_tg_manager() {
+    banner
+    echo -e "${CYAN}${BOLD}[WEB/TG] Install Account Manager${RESET}\n"
+    echo -e "${YELLOW}This installs a web panel and optional Telegram bot on this VPS.${RESET}"
+    echo -ne "${YELLOW}Continue? (y/n): ${RESET}"; read -r c
+    [[ "$c" != "y" && "$c" != "Y" ]] && { go_back; return; }
+
+    apt_update
+    pkg_install python3 python3-venv python3-pip nginx
+
+    mkdir -p "$WEBMGR_DIR" /var/log/proxymanager
+    write_webmgr_app
+    write_tg_bot
+
+    python3 -m venv "$WEBMGR_DIR/venv" >> "$LOG_DIR/install.log" 2>&1
+    "$WEBMGR_DIR/venv/bin/pip" install --upgrade pip >> "$LOG_DIR/install.log" 2>&1
+    "$WEBMGR_DIR/venv/bin/pip" install flask requests >> "$LOG_DIR/install.log" 2>&1
+
+    local admin_user admin_pass api_token secret_key
+    echo -ne "${YELLOW}Web admin username (default admin): ${RESET}"; read -r admin_user
+    admin_user=${admin_user:-admin}
+    if [[ ! "$admin_user" =~ ^[A-Za-z0-9._-]{3,32}$ ]]; then
+        log_err "Invalid admin username. Use 3-32 chars: A-Z a-z 0-9 . _ -"
+        press_enter
+        return
+    fi
+    echo -ne "${YELLOW}Web admin password (Enter=auto-generate): ${RESET}"; read -r admin_pass
+    [[ -z "$admin_pass" ]] && admin_pass=$(gen_password)
+    if [[ ! "$admin_pass" =~ ^[A-Za-z0-9@#$%._-]{4,64}$ ]]; then
+        log_err "Invalid admin password. Allowed chars: A-Z a-z 0-9 @ # $ % . _ - (4..64)"
+        press_enter
+        return
+    fi
+    api_token=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 36)
+    secret_key=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 48)
+
+    cat > "$WEBMGR_ENV" <<EOF
+ADMIN_USER=$admin_user
+ADMIN_PASS=$admin_pass
+API_TOKEN=$api_token
+PM_SECRET_KEY=$secret_key
+PM_WEB_PORT=$WEBMGR_PORT
+EOF
+    chmod 600 "$WEBMGR_ENV"
+
+    cat > "/etc/systemd/system/${WEBMGR_SVC}.service" <<EOF
+[Unit]
+Description=Proxy Manager Web Panel
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=$WEBMGR_DIR
+EnvironmentFile=$WEBMGR_ENV
+ExecStart=$WEBMGR_DIR/venv/bin/python3 $WEBMGR_DIR/app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now "$WEBMGR_SVC" >> "$LOG_DIR/install.log" 2>&1
+
+    local web_mode
+    echo -e "\n${YELLOW}Expose web panel on:${RESET}"
+    echo "  1. Port 80 (HTTP)"
+    echo "  2. Port 443 (HTTPS self-signed)"
+    echo -ne "${YELLOW}Choice (default 1): ${RESET}"; read -r web_mode
+    web_mode=${web_mode:-1}
+
+    if [[ "$web_mode" == "2" ]]; then
+        mkdir -p /etc/ssl/proxymanager
+        openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
+            -keyout /etc/ssl/proxymanager/web.key \
+            -out /etc/ssl/proxymanager/web.crt \
+            -subj "/CN=$(get_server_ip)" >> "$LOG_DIR/install.log" 2>&1
+        cat > "$WEBMGR_NGINX" <<EOF
+server {
+    listen 80;
+    server_name _;
+    return 301 https://\$host\$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name _;
+    ssl_certificate /etc/ssl/proxymanager/web.crt;
+    ssl_certificate_key /etc/ssl/proxymanager/web.key;
+    location / {
+        proxy_pass http://127.0.0.1:${WEBMGR_PORT};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    }
+}
+EOF
+        ufw allow 443/tcp >> "$LOG_DIR/install.log" 2>&1
+        ufw allow 80/tcp >> "$LOG_DIR/install.log" 2>&1
+    else
+        cat > "$WEBMGR_NGINX" <<EOF
+server {
+    listen 80;
+    server_name _;
+    location / {
+        proxy_pass http://127.0.0.1:${WEBMGR_PORT};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    }
+}
+EOF
+        ufw allow 80/tcp >> "$LOG_DIR/install.log" 2>&1
+    fi
+
+    ln -sf "$WEBMGR_NGINX" "$WEBMGR_NGINX_LINK"
+    nginx -t >> "$LOG_DIR/install.log" 2>&1 && systemctl restart nginx >> "$LOG_DIR/install.log" 2>&1
+
+    local tgbot_token allow_chats
+    echo -ne "\n${YELLOW}Telegram bot token (Enter to skip bot install): ${RESET}"; read -r tgbot_token
+    if [[ -n "$tgbot_token" ]]; then
+        echo -ne "${YELLOW}Allowed chat IDs (comma-separated, Enter=allow all): ${RESET}"; read -r allow_chats
+        cat > "$TGBOT_ENV" <<EOF
+TG_BOT_TOKEN=$tgbot_token
+PM_API_TOKEN=$api_token
+PM_WEB_URL=http://127.0.0.1:${WEBMGR_PORT}
+TG_CHAT_ALLOW=$allow_chats
+EOF
+        chmod 600 "$TGBOT_ENV"
+
+        cat > "/etc/systemd/system/${TGBOT_SVC}.service" <<EOF
+[Unit]
+Description=Proxy Manager Telegram Bot
+After=network.target $WEBMGR_SVC.service
+
+[Service]
+Type=simple
+WorkingDirectory=$WEBMGR_DIR
+EnvironmentFile=$TGBOT_ENV
+ExecStart=$WEBMGR_DIR/venv/bin/python3 $WEBMGR_DIR/tg_bot.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable --now "$TGBOT_SVC" >> "$LOG_DIR/install.log" 2>&1
+        log_ok "Telegram bot installed and started"
+    else
+        log_info "Telegram bot skipped"
+    fi
+
+    local ip proto
+    ip=$(get_server_ip)
+    proto="http"
+    [[ "$web_mode" == "2" ]] && proto="https"
+
+    echo -e "\n${GREEN}${BOLD}╔══════════════════════════════════════════════════════╗"
+    echo -e "║      WEB/TG ACCOUNT MANAGER INSTALLED               ║"
+    echo -e "╠══════════════════════════════════════════════════════╣"
+    echo -e "║  ${WHITE}Web URL     : ${GREEN}${proto}://$ip${GREEN}"
+    echo -e "║  ${WHITE}Admin User  : ${GREEN}$admin_user${GREEN}"
+    echo -e "║  ${WHITE}Admin Pass  : ${GREEN}$admin_pass${GREEN}"
+    echo -e "║  ${WHITE}API Token   : ${GREEN}$api_token${GREEN}"
+    echo -e "║  ${WHITE}Web Service : ${GREEN}$WEBMGR_SVC${GREEN}"
+    if [[ -n "$tgbot_token" ]]; then
+        echo -e "║  ${WHITE}TG Service  : ${GREEN}$TGBOT_SVC${GREEN}"
+    else
+        echo -e "║  ${WHITE}TG Service  : ${YELLOW}Not installed${GREEN}"
+    fi
+    echo -e "╚══════════════════════════════════════════════════════╝${RESET}"
+    press_enter
+}
+
+web_tg_status() {
+    banner
+    echo -e "${CYAN}${BOLD}[WEB/TG] Manager Status${RESET}\n"
+
+    if systemctl is-active --quiet "$WEBMGR_SVC" 2>/dev/null; then
+        echo -e "  ${GREEN}● $WEBMGR_SVC${RESET} — RUNNING"
+    else
+        echo -e "  ${RED}● $WEBMGR_SVC${RESET} — STOPPED/NOT INSTALLED"
+    fi
+
+    if systemctl is-active --quiet "$TGBOT_SVC" 2>/dev/null; then
+        echo -e "  ${GREEN}● $TGBOT_SVC${RESET} — RUNNING"
+    else
+        echo -e "  ${YELLOW}● $TGBOT_SVC${RESET} — NOT RUNNING"
+    fi
+
+    if systemctl is-active --quiet nginx 2>/dev/null; then
+        echo -e "  ${GREEN}● nginx${RESET} — RUNNING"
+    else
+        echo -e "  ${YELLOW}● nginx${RESET} — NOT RUNNING"
+    fi
+
+    if [[ -f "$WEBMGR_ENV" ]]; then
+        # shellcheck disable=SC1090
+        source "$WEBMGR_ENV"
+        echo -e "\n${CYAN}Web settings:${RESET}"
+        echo -e "  Admin user: ${WHITE}${ADMIN_USER}${RESET}"
+        echo -e "  Local app : ${WHITE}127.0.0.1:${PM_WEB_PORT}${RESET}"
+    fi
+
+    echo -e "\n${CYAN}Nginx exposure:${RESET}"
+    if [[ -f "$WEBMGR_NGINX" ]]; then
+        grep -E "listen 80|listen 443|server_name" "$WEBMGR_NGINX" | sed 's/^/  /'
+    else
+        echo "  Nginx site file not found"
+    fi
+
+    echo -e "\n${CYAN}Recent web logs:${RESET}"
+    journalctl -u "$WEBMGR_SVC" -n 8 --no-pager 2>/dev/null | sed 's/^/  /'
+
+    if systemctl list-unit-files | grep -q "^${TGBOT_SVC}.service"; then
+        echo -e "\n${CYAN}Recent TG logs:${RESET}"
+        journalctl -u "$TGBOT_SVC" -n 8 --no-pager 2>/dev/null | sed 's/^/  /'
+    fi
+    press_enter
+}
+
+uninstall_web_tg_manager() {
+    banner
+    echo -e "${RED}${BOLD}[WEB/TG] Uninstall Account Manager${RESET}\n"
+    echo -ne "${YELLOW}Type UNINSTALL to continue: ${RESET}"; read -r conf
+    [[ "$conf" != "UNINSTALL" ]] && { log_warn "Aborted"; press_enter; return; }
+
+    systemctl stop "$TGBOT_SVC" "$WEBMGR_SVC" 2>/dev/null
+    systemctl disable "$TGBOT_SVC" "$WEBMGR_SVC" 2>/dev/null
+    rm -f "/etc/systemd/system/${WEBMGR_SVC}.service" "/etc/systemd/system/${TGBOT_SVC}.service"
+    rm -f "$WEBMGR_ENV" "$TGBOT_ENV"
+    rm -f "$WEBMGR_NGINX_LINK" "$WEBMGR_NGINX"
+    rm -rf "$WEBMGR_DIR"
+
+    systemctl daemon-reload
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null
+    log_ok "Web/TG Account Manager removed"
     press_enter
 }
 
