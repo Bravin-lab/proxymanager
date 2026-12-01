@@ -131,7 +131,7 @@ _short_left() {
 _svc_dot() {
     if systemctl is-active --quiet "$1" 2>/dev/null; then printf '%s●%s%s' "$K_G" "$K_RST" "$2"
     elif systemctl cat "$1" >/dev/null 2>&1;          then printf '%s●%s%s' "$K_RED" "$K_RST" "$2"
-    else printf '%s●%s%s' "$K_GRY" "$K_RST" "$2"; fi
+    else printf '%s●%s%s' "$K_GRY" "$RST" "$2"; fi
 }
 
 # ── Decorative art ────────────────────────────────────────────
@@ -183,7 +183,9 @@ _secdiv() { _dash 81; L+=("${K_DG}├${DASH}┤${K_RST}"); }
 _cat() {
     local col=$1 num=$2 title=$3 desc=$4
     _row 81 " ${col}${K_BOLD}[${num}]${K_RST} ${col}${K_BOLD}${title}${K_RST}"; L+=("$ROW")
-    _row 81 "     ${K_GRY}${desc}${K_RST}"; L+=("$ROW")
+    if [[ -n "$desc" ]]; then
+        _row 81 "     ${K_GRY}${desc}${K_RST}"; L+=("$ROW")
+    fi
     _row 81 ""; L+=("$ROW")
 }
 
@@ -227,7 +229,7 @@ draw_dashboard() {
     local hood=("   ▄▄██████▄▄   " "  ██▀      ▀██  " "  █  ${K_G}●${K_DG}    ${K_G}●${K_DG}  █  " "  ▀█▄      ▄█▀  " "    ▀▀████▀▀    ")
     local map=("   ▄▄▄▄▄     ▄▄▄██▄▄▄▄██▄▄▄▄" "  ▀█████▄▄  ▀████▀▀█████████▀" "    ▀███▀▀    ▀██▄  ▀█▀ ▀▀██ " "      ▀▀        ▀▀▀    ▀▀▀    ")
     local ttl=("$T1" "$T2" "$T3"
-        "${K_GRY}──  ${K_G}Ubuntu VPS Edition${K_GRY}  ──────────────────${K_RST}"
+        "${K_GRY}──  ${K_G}Powered by Bravin ${K_GRY}  ──────────────────${K_RST}"
         "${K_G}◆ HTTP/HTTPS (Squid)${K_RST}   ${K_BLU}◆ SOCKS5 (Dante)${K_RST}   ${K_PUR}◆ Multi (3proxy)${K_RST}")
     local out=()
     _hline '╭' '╮' $W; out+=("$HL")
@@ -254,12 +256,12 @@ draw_dashboard() {
 
     # ----- LEFT PANEL: MAIN MENU -------------------------------
     _top "${K_G}${K_BOLD}≡ MAIN MENU${K_RST}" 83; L+=("$TOP")
-    _cat "$K_G"   1 "INSTALLATION"        "Squid (HTTP/HTTPS) · Dante (SOCKS5) · 3proxy · install all"
-    _cat "$K_BLU" 2 "USER MANAGEMENT"     "Add · edit · delete · bulk import · account expiry · rotate passwords"
-    _cat "$K_PUR" 3 "PROXY MANAGEMENT"    "Services · ports · logs · bandwidth · firewall · export · test"
-    _cat "$K_PNK" 4 "LEAKPROOF HARDENING" "IPv6 · DNS · headers · TTL · iptables — apply, check, undo"
-    _cat "$K_YEL" 5 "SSL / DOMAIN"        "Let's Encrypt certificates, renewal and status"
-    _cat "$K_RED" 6 "ANTI-DETECTION (Bypass VPN/Proxy Detection)" "DNS leak protection · leak status check"
+    _cat "$K_G"   1 "INSTALLATION" ""
+    _cat "$K_BLU" 2 "USER MANAGEMENT" ""
+    _cat "$K_PUR" 3 "PROXY MANAGEMENT" ""
+    _cat "$K_PNK" 4 "LEAKPROOF HARDENING" ""
+    _cat "$K_YEL" 5 "SSL / DOMAIN" ""
+    _cat "$K_RED" 6 "ANTI-DETECTION (Bypass VPN/Proxy Detection)" ""
     _row 81 " ${K_RED} 0.${K_RST} ${K_RED}Exit${K_RST}"; L+=("$ROW")
     _bot 83; L+=("$BOT")
 
@@ -318,7 +320,7 @@ banner() {
     if (( cols >= 60 )); then
         l1="  ${K_W}${K_BOLD}PROXY MANAGER${K_RST} ${K_G}${K_BOLD}PRO${K_RST}  ${K_GRY}·${K_RST}  ${K_G}Ubuntu VPS Edition${K_RST}"
         r1="${st_col}● ${SI_STATUS}${K_RST}  "
-        l2="  ${K_GRY}IP${K_RST} ${K_W}${SI_PUB}${K_RST}  ${K_GRY}│${K_RST}  ${K_GRY}Host${K_RST} ${K_W}${SI_HOST:0:16}${K_RST}  ${K_GRY}│${K_RST}  ${K_GRY}OS${K_RST} ${K_W}${SI_OS:0:20}${K_RST}"
+        l2="  ${K_GRY}IP${K_RST} ${K_W}${SI_PUB}${K_RST}  ${K_GRY}│${K_RST}  ${K_GRY}Host${K_RST} ${K_W}${SI_HOST:0:16}${K_RST}  ${K_GRY}│${KRST}  ${K_GRY}OS${KRST} ${K_W}${SI_OS:0:20}${K_RST}"
     else
         l1=" ${K_W}${K_BOLD}PROXY MANAGER${K_RST} ${K_G}${K_BOLD}PRO${K_RST}"
         r1="${st_col}●${K_RST} "
@@ -1400,14 +1402,15 @@ EOF
 }
 
 # ══════════════════════════════════════════════════════════════
-#  4. INSTALL ALL
+#  INSTALL ALL
 # ══════════════════════════════════════════════════════════════
 install_all() {
     banner
     echo -e "${CYAN}${BOLD}[4] Installing ALL proxy servers${RESET}\n"
     log_info "This will install Squid + Dante + 3proxy"
     echo -ne "${YELLOW}Continue? (y/n): ${RESET}"; read -r c
-    [[ "$c" != "y" ]] && go_back
+    [[ "$c" != "y" && "$c" != "Y" ]] && { go_back; return; }
+
     install_squid_silent
     install_dante_silent
     install_3proxy_silent
@@ -1431,7 +1434,7 @@ install_3proxy_silent() {
 }
 
 # ══════════════════════════════════════════════════════════════
-#  5. ADD USER
+#  ADD USER
 # ══════════════════════════════════════════════════════════════
 add_user() {
     banner
@@ -2611,9 +2614,7 @@ install_web_tg_manager() {
     fi
     echo -ne "${YELLOW}Web admin password (Enter=auto-generate): ${RESET}"; read -r admin_pass
     [[ -z "$admin_pass" ]] && admin_pass=$(gen_password)
-    if [[ ! "$admin_pass" =~ ^[A-Za-z0-9@#$%._-]{4,64}$ ]]; then
-        log_err "Invalid admin password. Allowed chars: A-Z a-z 0-9 @ # $ % . _ - (4..64)"
-        press_enter
+    if [[ ! "$admin_pass" =~ ^[A-Za-z
         return
     fi
     api_token=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 36)
@@ -2854,12 +2855,10 @@ auto_rotate() {
             [[ ! -f $USERS_FILE ]] && { log_err "No users"; press_enter; return; }
             local tmp; tmp=$(mktemp)
             while IFS=: read -r user _ type created; do
-                local newpass; newpass=$(gen_password)
-                add_squid_user "$user" "$newpass"
-                add_dante_user "$user" "$newpass"
-                add_3proxy_user "$user" "$newpass"
-                echo "$user:$newpass:$type:$created" >> "$tmp"
-                log_ok "Rotated: $user → $newpass"
+                local np; np=$(gen_password)
+                add_squid_user "$user" "$np"; add_dante_user "$user" "$np"; add_3proxy_user "$user" "$np"
+                echo "$user:$np:$type:$created" >> "$tmp"
+                log_ok "Rotated: $user → $np"
             done < "$USERS_FILE"
             mv "$tmp" "$USERS_FILE"
             log_ok "All passwords rotated"
@@ -3320,34 +3319,6 @@ leakproof_check() {
     [[ "$ip6policy" -gt 0 ]] \
         && echo -e "  ${GREEN}✔ PASS${RESET}  ip6tables INPUT policy is DROP" && ((pass++)) \
         || echo -e "  ${RED}✗ FAIL${RESET}  ip6tables not hardened" && ((fail++))
-
-    echo -e "\n${CYAN}── Squid Header Stripping ──────────────────────────────${RESET}"
-    if [[ -f $SQUID_CONF ]]; then
-        grep -q "forwarded_for delete" "$SQUID_CONF" \
-            && echo -e "  ${GREEN}✔ PASS${RESET}  forwarded_for delete" && ((pass++)) \
-            || echo -e "  ${RED}✗ FAIL${RESET}  forwarded_for NOT stripped" && ((fail++))
-        grep -q "via off" "$SQUID_CONF" \
-            && echo -e "  ${GREEN}✔ PASS${RESET}  Via header off" && ((pass++)) \
-            || echo -e "  ${RED}✗ FAIL${RESET}  Via header NOT stripped" && ((fail++))
-        grep -q "request_header_access All deny all" "$SQUID_CONF" \
-            && echo -e "  ${GREEN}✔ PASS${RESET}  All extra headers denied" && ((pass++)) \
-            || echo -e "  ${YELLOW}⚠ WARN${RESET}  Header deny-all not found" && ((warn++))
-        grep -q "request_header_replace User-Agent" "$SQUID_CONF" \
-            && echo -e "  ${GREEN}✔ PASS${RESET}  User-Agent spoofing active" && ((pass++)) \
-            || echo -e "  ${YELLOW}⚠ WARN${RESET}  User-Agent NOT spoofed" && ((warn++))
-    else
-        warn_item "Squid not installed — HTTP header check skipped"
-    fi
-
-    echo -e "\n${CYAN}── Kernel Hardening ────────────────────────────────────${RESET}"
-    local ttl; ttl=$(sysctl -n net.ipv4.ip_default_ttl 2>/dev/null)
-    check_item "TTL set to 128" "$ttl" "128"
-    local syncookies; syncookies=$(sysctl -n net.ipv4.tcp_syncookies 2>/dev/null)
-    check_item "SYN cookies enabled" "$syncookies" "1"
-    local icmp; icmp=$(sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null)
-    check_item "ICMP ping hidden (stealth)" "$icmp" "1"
-    local rp; rp=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null)
-    check_item "IP spoofing protection" "$rp" "1"
 
     echo -e "\n${CYAN}── Proxy Services ──────────────────────────────────────${RESET}"
     for svc in squid danted 3proxy; do
