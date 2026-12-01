@@ -2793,13 +2793,13 @@ leakproof_harden() {
     echo -e "  • Lock DNS to 1.1.1.1 / 8.8.8.8 (immutable)"
     echo -e "  • Block DNS bypass (port 53 lockdown)"
     echo -e "  • Full Squid header stripping"
-    echo -e "  • Force proxy environment variables"
+    echo -e "  • Keep host networking policy intact (no global proxy env forcing)"
     echo -e "  • Randomize TTL (anti-fingerprint)"
     echo -e "  • Kernel network hardening (sysctl)"
     echo -e "  • Save iptables rules (persist on reboot)"
     echo -e ""
     echo -ne "${YELLOW}Apply all hardening? (y/n): ${RESET}"; read -r c
-    [[ "$c" != "y" ]] && go_back
+    [[ "$c" != "y" ]] && { go_back; return; }
 
     # ── Backup marker ────────────────────────────────────────
     mkdir -p "$CONFIG_DIR/hardening_backup"
@@ -2888,28 +2888,26 @@ EOF
 
     # ── STEP 5: Block DNS bypass via iptables ────────────────
     log_info "STEP 5/8 — Blocking DNS bypass (port 53 lockdown)..."
-    # Allow DNS only to our chosen servers
-    iptables -F OUTPUT 2>/dev/null || true
+    # Use a dedicated chain so existing host firewall policy is preserved.
+    iptables -N PM-DNS-LOCKDOWN 2>/dev/null || true
+    iptables -F PM-DNS-LOCKDOWN 2>/dev/null || true
+    iptables -D OUTPUT -j PM-DNS-LOCKDOWN 2>/dev/null || true
+    iptables -I OUTPUT 1 -j PM-DNS-LOCKDOWN
 
-    # Allow DNS to trusted resolvers only
-    iptables -A OUTPUT -p udp -d 1.1.1.1 --dport 53 -j ACCEPT
-    iptables -A OUTPUT -p tcp -d 1.1.1.1 --dport 53 -j ACCEPT
-    iptables -A OUTPUT -p udp -d 1.0.0.1 --dport 53 -j ACCEPT
-    iptables -A OUTPUT -p udp -d 8.8.8.8 --dport 53 -j ACCEPT
-    iptables -A OUTPUT -p tcp -d 8.8.8.8 --dport 53 -j ACCEPT
-    iptables -A OUTPUT -p udp -d 9.9.9.9 --dport 53 -j ACCEPT
-    iptables -A OUTPUT -p tcp -d 9.9.9.9 --dport 53 -j ACCEPT
+    # Allow DNS only to trusted resolvers.
+    iptables -A PM-DNS-LOCKDOWN -p udp -d 1.1.1.1 --dport 53 -j ACCEPT
+    iptables -A PM-DNS-LOCKDOWN -p tcp -d 1.1.1.1 --dport 53 -j ACCEPT
+    iptables -A PM-DNS-LOCKDOWN -p udp -d 1.0.0.1 --dport 53 -j ACCEPT
+    iptables -A PM-DNS-LOCKDOWN -p tcp -d 1.0.0.1 --dport 53 -j ACCEPT
+    iptables -A PM-DNS-LOCKDOWN -p udp -d 8.8.8.8 --dport 53 -j ACCEPT
+    iptables -A PM-DNS-LOCKDOWN -p tcp -d 8.8.8.8 --dport 53 -j ACCEPT
+    iptables -A PM-DNS-LOCKDOWN -p udp -d 9.9.9.9 --dport 53 -j ACCEPT
+    iptables -A PM-DNS-LOCKDOWN -p tcp -d 9.9.9.9 --dport 53 -j ACCEPT
 
-    # Block all other DNS (prevents bypass)
-    iptables -A OUTPUT -p udp --dport 53 -j DROP
-    iptables -A OUTPUT -p tcp --dport 53 -j DROP
-    log_ok "DNS locked — only 1.1.1.1, 8.8.8.8, 9.9.9.9 allowed"
-
-    # Block DNS over HTTPS known IPs (Cloudflare DoH, Google DoH)
-    # These bypass system DNS entirely
-    iptables -A OUTPUT -p tcp -d 1.1.1.1 --dport 443 -j ACCEPT
-    iptables -A OUTPUT -p tcp -d 8.8.8.8 --dport 443 -j ACCEPT
-    log_ok "DoH endpoints controlled"
+    # Block all other DNS over port 53.
+    iptables -A PM-DNS-LOCKDOWN -p udp --dport 53 -j DROP
+    iptables -A PM-DNS-LOCKDOWN -p tcp --dport 53 -j DROP
+    log_ok "DNS locked — only 1.1.1.1, 1.0.0.1, 8.8.8.8, 9.9.9.9 allowed"
 
     # ── STEP 6: Full Squid header stripping ─────────────────
     log_info "STEP 6/8 — Applying full Squid header stripping..."
@@ -2981,24 +2979,9 @@ EOF
         log_warn "Squid not installed — skipping header stripping"
     fi
 
-    # ── STEP 7: Force proxy environment variables ────────────
-    log_info "STEP 7/8 — Forcing system-wide proxy environment..."
-    local ip; ip=$(get_server_ip)
-
-    # Remove old entries
-    sed -i '/http_proxy\|https_proxy\|HTTP_PROXY\|HTTPS_PROXY\|no_proxy/Id' /etc/environment
-
-    cat >> /etc/environment <<EOF
-
-# Proxy Manager Pro — Force proxy for all system traffic
-http_proxy="http://127.0.0.1:${HTTP_PORT}"
-https_proxy="http://127.0.0.1:${HTTP_PORT}"
-HTTP_PROXY="http://127.0.0.1:${HTTP_PORT}"
-HTTPS_PROXY="http://127.0.0.1:${HTTP_PORT}"
-no_proxy="localhost,127.0.0.1,::1"
-NO_PROXY="localhost,127.0.0.1,::1"
-EOF
-    log_ok "System-wide proxy environment forced"
+    # ── STEP 7: Keep host environment untouched ─────────────
+    log_info "STEP 7/8 — Leaving /etc/environment unchanged (safer for VPS services)..."
+    log_ok "Skipped system-wide proxy environment changes"
 
     # ── STEP 8: Kernel / TTL / Network hardening ─────────────
     log_info "STEP 8/8 — Applying kernel network hardening..."
@@ -3079,7 +3062,7 @@ EOF
     echo -e "║  ${GREEN}✔ Port 53 locked (DNS bypass blocked)${MAGENTA}                  ║"
     echo -e "║  ${GREEN}✔ Full Squid header stripping${MAGENTA}                          ║"
     echo -e "║  ${GREEN}✔ User-Agent spoofed (Chrome/Windows)${MAGENTA}                  ║"
-    echo -e "║  ${GREEN}✔ System proxy env forced${MAGENTA}                              ║"
+    echo -e "║  ${GREEN}✔ Host environment preserved (no global proxy env)${MAGENTA}     ║"
     echo -e "║  ${GREEN}✔ TTL randomized to 128${MAGENTA}                                ║"
     echo -e "║  ${GREEN}✔ Kernel hardening (SYN, ICMP, spoofing)${MAGENTA}               ║"
     echo -e "║  ${GREEN}✔ iptables rules saved (reboot persistent)${MAGENTA}             ║"
@@ -3139,10 +3122,17 @@ leakproof_check() {
         || echo -e "  ${GREEN}✔ PASS${RESET}  systemd-resolved is disabled" && ((pass++))
 
     echo -e "\n${CYAN}── iptables DNS Lockdown ───────────────────────────────${RESET}"
-    local dns_drop; dns_drop=$(iptables -L OUTPUT -n 2>/dev/null | grep -c "dpt:53.*DROP")
-    [[ "$dns_drop" -gt 0 ]] \
-        && echo -e "  ${GREEN}✔ PASS${RESET}  Port 53 DROP rules active ($dns_drop rules)" && ((pass++)) \
-        || echo -e "  ${RED}✗ FAIL${RESET}  No port 53 DROP rules — DNS bypass possible" && ((fail++))
+    local dns_chain jump_ok dns_drop
+    dns_chain=$(iptables -S PM-DNS-LOCKDOWN 2>/dev/null | wc -l)
+    jump_ok=$(iptables -S OUTPUT 2>/dev/null | grep -c -- "-j PM-DNS-LOCKDOWN")
+    dns_drop=$(iptables -S PM-DNS-LOCKDOWN 2>/dev/null | grep -c -- "--dport 53 -j DROP")
+    if [[ "$dns_chain" -gt 0 && "$jump_ok" -gt 0 && "$dns_drop" -gt 0 ]]; then
+        echo -e "  ${GREEN}✔ PASS${RESET}  PM-DNS-LOCKDOWN chain active (DNS bypass blocked)"
+        ((pass++))
+    else
+        echo -e "  ${RED}✗ FAIL${RESET}  Dedicated DNS lockdown chain not active"
+        ((fail++))
+    fi
 
     echo -e "\n${CYAN}── ip6tables Status ────────────────────────────────────${RESET}"
     local ip6policy; ip6policy=$(ip6tables -L INPUT -n 2>/dev/null | head -1 | grep -c "DROP")
@@ -3208,7 +3198,7 @@ leakproof_undo() {
     echo -e "${MAGENTA}${BOLD}[25] Undo Leakproof Hardening${RESET}\n"
     echo -e "${YELLOW}This will restore original network settings.${RESET}"
     echo -ne "${YELLOW}Continue? (y/n): ${RESET}"; read -r c
-    [[ "$c" != "y" ]] && go_back
+    [[ "$c" != "y" ]] && { go_back; return; }
 
     local BAK="$CONFIG_DIR/hardening_backup"
 
@@ -3246,14 +3236,16 @@ leakproof_undo() {
     sysctl -p >> "$LOG_DIR/hardening.log" 2>&1
     log_ok "IPv6 re-enabled"
 
-    # Flush iptables DNS rules
-    iptables -F OUTPUT 2>/dev/null
+    # Remove only Proxy Manager DNS lockdown chain (preserve host OUTPUT policy)
+    iptables -D OUTPUT -j PM-DNS-LOCKDOWN 2>/dev/null || true
+    iptables -F PM-DNS-LOCKDOWN 2>/dev/null || true
+    iptables -X PM-DNS-LOCKDOWN 2>/dev/null || true
     ip6tables -F 2>/dev/null
     ip6tables -P INPUT ACCEPT 2>/dev/null
     ip6tables -P OUTPUT ACCEPT 2>/dev/null
     ip6tables -P FORWARD ACCEPT 2>/dev/null
     netfilter-persistent save 2>/dev/null
-    log_ok "iptables rules cleared"
+    log_ok "Proxy Manager DNS lockdown rules cleared"
 
     # Re-enable systemd-resolved
     systemctl enable systemd-resolved 2>/dev/null
