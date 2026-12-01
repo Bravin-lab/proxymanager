@@ -1231,7 +1231,7 @@ _build_3proxy() {
             git clone --depth 1 https://github.com/3proxy/3proxy.git "$WORKDIR/3proxy-src" \
             >> "$LOG_DIR/install.log" 2>&1 \
             && cd "$WORKDIR/3proxy-src" \
-            || { log_err "Could not download 3proxy source"; cd /; rm -rf "$WORKDIR"; return
+            || { log_err "Could not download 3proxy source"; cd /; rm -rf "$WORKDIR"; return 1; }
     else
         log_info "Downloading 3proxy $LATEST_TAG ..."
         local DL_URL="https://github.com/3proxy/3proxy/archive/refs/tags/${LATEST_TAG}.tar.gz"
