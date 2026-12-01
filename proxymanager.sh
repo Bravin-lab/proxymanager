@@ -2234,19 +2234,137 @@ def create_account(user: str, password: str, ptype: str, days: int):
 
 LOGIN_HTML = """
 <!doctype html>
-<html><head><meta charset=\"utf-8\"><title>Proxy Manager Login</title>
-<style>body{font-family:Arial,sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;height:100vh;margin:0}.box{background:#1e293b;padding:24px;border-radius:12px;width:320px}input{width:100%;margin:8px 0;padding:10px;border-radius:8px;border:1px solid #334155;background:#0b1220;color:#e2e8f0}button{width:100%;padding:10px;border:0;border-radius:8px;background:#22c55e;color:#052e16;font-weight:bold}.e{color:#fca5a5}</style></head>
-<body><form class=\"box\" method=\"post\"><h2>Proxy Manager</h2>{% if err %}<div class=\"e\">{{err}}</div>{% endif %}<input name=\"user\" placeholder=\"Admin user\"><input type=\"password\" name=\"pass\" placeholder=\"Admin password\"><button>Sign in</button></form></body></html>
+<html>
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>Proxy Manager Login</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@500&display=swap');
+:root{--bg:#0b1220;--bg2:#101b2e;--card:#111c30;--edge:#2d3f5d;--text:#e9eef8;--muted:#9fb0cc;--orange:#f48120;--orange2:#ff9e4a;--danger:#ff7f7f}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(1200px 600px at 10% -10%,#22375b 0%,transparent 60%),radial-gradient(1000px 500px at 90% 110%,#3a2715 0%,transparent 60%),linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text);font-family:'Space Grotesk',sans-serif;display:grid;place-items:center;padding:20px}
+.shell{width:min(420px,100%);background:linear-gradient(180deg,rgba(244,129,32,.14),rgba(17,28,48,.95) 24%);border:1px solid var(--edge);border-radius:18px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+.brand{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.flare{width:34px;height:34px;border-radius:50%;background:conic-gradient(from 220deg,var(--orange),var(--orange2),#ffd7af,var(--orange));box-shadow:0 0 0 5px rgba(244,129,32,.14)}
+.title{font-weight:700;letter-spacing:.3px}
+.subtitle{margin:2px 0 18px;color:var(--muted);font-size:13px}
+.error{background:rgba(255,127,127,.13);border:1px solid rgba(255,127,127,.45);color:#ffd4d4;border-radius:10px;padding:8px 10px;margin-bottom:10px}
+label{display:block;font-size:12px;color:var(--muted);margin:8px 0 6px}
+input{width:100%;padding:11px 12px;border-radius:10px;border:1px solid var(--edge);background:#0b1528;color:var(--text);outline:none}
+input:focus{border-color:var(--orange);box-shadow:0 0 0 3px rgba(244,129,32,.2)}
+button{margin-top:14px;width:100%;padding:11px 12px;border:0;border-radius:10px;background:linear-gradient(90deg,var(--orange),var(--orange2));color:#2c1601;font-weight:700;cursor:pointer}
+.mono{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--muted);margin-top:10px}
+</style>
+</head>
+<body>
+<form class=\"shell\" method=\"post\">
+    <div class=\"brand\"><div class=\"flare\"></div><div class=\"title\">Proxy Manager Control</div></div>
+    <p class=\"subtitle\">Cloud edge style admin panel</p>
+    {% if err %}<div class=\"error\">{{err}}</div>{% endif %}
+    <label>Admin User</label>
+    <input name=\"user\" placeholder=\"admin\" autocomplete=\"username\">
+    <label>Admin Password</label>
+    <input type=\"password\" name=\"pass\" placeholder=\"password\" autocomplete=\"current-password\">
+    <button>Sign In</button>
+    <div class=\"mono\">proxymanager / secure session</div>
+</form>
+</body>
+</html>
 """
 
 
 DASH_HTML = """
 <!doctype html>
-<html><head><meta charset=\"utf-8\"><title>Proxy Manager Web</title>
-<style>body{font-family:Arial,sans-serif;margin:0;background:#020617;color:#e2e8f0}.wrap{max-width:980px;margin:24px auto;padding:0 12px}.card{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:16px;margin-bottom:16px}input,select{padding:9px;border-radius:8px;border:1px solid #374151;background:#030712;color:#e5e7eb}button{padding:9px 14px;border:0;border-radius:8px;background:#22c55e;color:#052e16;font-weight:bold}table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #1f2937;padding:8px;text-align:left}.danger{background:#ef4444;color:#fff}.row{display:flex;gap:8px;flex-wrap:wrap}</style></head>
-<body><div class=\"wrap\"><div class=\"card\"><h2>Proxy Manager Web</h2><div>Ports: HTTP {{ports.HTTP_PORT}}, SOCKS5 {{ports.SOCKS5_PORT}}, 3proxy HTTP {{ports.PROXY3_HTTP}}, 3proxy SOCKS {{ports.PROXY3_SOCKS}}</div><div><a href=\"/logout\" style=\"color:#93c5fd\">Logout</a></div></div>
-<div class=\"card\"><h3>Create account</h3>{% if msg %}<div>{{msg}}</div>{% endif %}<form method=\"post\" action=\"/create\" class=\"row\"><input name=\"user\" placeholder=\"username\" required><input name=\"pass\" placeholder=\"password\" required><select name=\"ptype\"><option value=\"all\">all</option><option value=\"squid\">squid</option><option value=\"dante\">dante</option><option value=\"3proxy\">3proxy</option></select><input name=\"days\" placeholder=\"expiry days (0=never)\" value=\"0\"><button>Create</button></form></div>
-<div class=\"card\"><h3>Current users</h3><table><tr><th>User</th><th>Password</th><th>Type</th><th>Created</th><th>Action</th></tr>{% for u in users %}<tr><td>{{u.user}}</td><td>{{u.pass}}</td><td>{{u.type}}</td><td>{{u.created}}</td><td><form method=\"post\" action=\"/delete\" onsubmit=\"return confirm('Delete '+ '{{u.user}}' + '?')\"><input type=\"hidden\" name=\"user\" value=\"{{u.user}}\"><button class=\"danger\">Delete</button></form></td></tr>{% endfor %}</table></div></div></body></html>
+<html>
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>Proxy Manager Web</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@500&display=swap');
+:root{--bg:#0a1322;--bg2:#0e1a31;--card:#111f38;--line:#2a3e61;--text:#eaf1ff;--muted:#9eb3d6;--orange:#f48120;--orange2:#ffad66;--red:#f06666;--ok:#a5ffd6}
+*{box-sizing:border-box}
+body{margin:0;font-family:'Space Grotesk',sans-serif;background:radial-gradient(1200px 500px at 0% 0%,#20345a 0%,transparent 65%),radial-gradient(1000px 500px at 100% 100%,#3e2a18 0%,transparent 60%),linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text)}
+.wrap{max-width:1100px;margin:26px auto;padding:0 14px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:linear-gradient(180deg,rgba(244,129,32,.15),rgba(17,31,56,.95) 30%);border:1px solid var(--line);border-radius:18px;padding:16px 18px;margin-bottom:14px;box-shadow:0 16px 42px rgba(0,0,0,.35)}
+.brand{display:flex;align-items:center;gap:12px}
+.flare{width:30px;height:30px;border-radius:50%;background:conic-gradient(from 220deg,var(--orange),var(--orange2),#ffe0bf,var(--orange));box-shadow:0 0 0 5px rgba(244,129,32,.14)}
+.ttl{font-weight:700;letter-spacing:.35px}
+.sub{font-size:12px;color:var(--muted)}
+.logout{border:1px solid var(--line);padding:9px 12px;border-radius:10px;color:#ffd9b2;text-decoration:none;background:#0f1f3a}
+.grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px}
+.card{grid-column:span 12;background:rgba(17,31,56,.94);border:1px solid var(--line);border-radius:14px;padding:14px}
+.ports{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.pill{font-family:'JetBrains Mono',monospace;font-size:11px;padding:6px 8px;border-radius:999px;background:#0d192f;border:1px solid #31486f;color:#c5d6f1}
+.msg{margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(165,255,214,.12);border:1px solid rgba(165,255,214,.45);color:var(--ok)}
+.row{display:grid;grid-template-columns:2fr 2fr 1.3fr 1.5fr auto;gap:8px}
+input,select{width:100%;padding:10px 11px;border-radius:10px;border:1px solid var(--line);background:#0d1a31;color:var(--text);outline:none}
+input:focus,select:focus{border-color:var(--orange);box-shadow:0 0 0 3px rgba(244,129,32,.2)}
+button{padding:10px 12px;border:0;border-radius:10px;background:linear-gradient(90deg,var(--orange),var(--orange2));color:#341a02;font-weight:700;cursor:pointer}
+button.danger{background:linear-gradient(90deg,#d94f4f,#ff8989);color:#fff}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:9px;border-bottom:1px solid #253b61;text-align:left}
+th{color:#d0def5;font-size:12px;text-transform:uppercase;letter-spacing:.5px}
+.mono{font-family:'JetBrains Mono',monospace;font-size:12px}
+@media (max-width:900px){.row{grid-template-columns:1fr 1fr}.row button{grid-column:span 2}}
+@media (max-width:640px){.row{grid-template-columns:1fr}.row button{grid-column:auto}}
+</style>
+</head>
+<body>
+<div class=\"wrap\">
+    <div class=\"top\">
+        <div class=\"brand\"><div class=\"flare\"></div><div><div class=\"ttl\">Proxy Manager Web Console</div><div class=\"sub\">Cloud edge inspired control plane</div></div></div>
+        <a class=\"logout\" href=\"/logout\">Logout</a>
+    </div>
+
+    <div class=\"grid\">
+        <div class=\"card\">
+            <div class=\"ttl\">Port Map</div>
+            <div class=\"ports\">
+                <span class=\"pill\">HTTP {{ports.HTTP_PORT}}</span>
+                <span class=\"pill\">SOCKS5 {{ports.SOCKS5_PORT}}</span>
+                <span class=\"pill\">3proxy HTTP {{ports.PROXY3_HTTP}}</span>
+                <span class=\"pill\">3proxy SOCKS {{ports.PROXY3_SOCKS}}</span>
+            </div>
+        </div>
+
+        <div class=\"card\">
+            <div class=\"ttl\">Create Account</div>
+            {% if msg %}<div class=\"msg\">{{msg}}</div>{% endif %}
+            <form method=\"post\" action=\"/create\" class=\"row\" style=\"margin-top:10px\">
+                <input name=\"user\" placeholder=\"username\" required>
+                <input name=\"pass\" placeholder=\"password\" required>
+                <select name=\"ptype\"><option value=\"all\">all</option><option value=\"squid\">squid</option><option value=\"dante\">dante</option><option value=\"3proxy\">3proxy</option></select>
+                <input name=\"days\" placeholder=\"expiry days (0=never)\" value=\"0\">
+                <button>Create</button>
+            </form>
+        </div>
+
+        <div class=\"card\">
+            <div class=\"ttl\">Current Users</div>
+            <table>
+                <tr><th>User</th><th>Password</th><th>Type</th><th>Created</th><th>Action</th></tr>
+                {% for u in users %}
+                <tr>
+                    <td class=\"mono\">{{u.user}}</td>
+                    <td class=\"mono\">{{u.pass}}</td>
+                    <td>{{u.type}}</td>
+                    <td>{{u.created}}</td>
+                    <td>
+                        <form method=\"post\" action=\"/delete\" onsubmit=\"return confirm('Delete '+ '{{u.user}}' + '?')\">
+                            <input type=\"hidden\" name=\"user\" value=\"{{u.user}}\">
+                            <button class=\"danger\">Delete</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </table>
+        </div>
+    </div>
+</div>
+</body>
+</html>
 """
 
 
