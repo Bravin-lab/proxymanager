@@ -407,7 +407,8 @@ sub_leakproof() { _menu_screen sub_leakproof "LEAKPROOF HARDENING" "$K_PNK" "Bac
 
 sub_ssl() { _menu_screen sub_ssl "SSL / DOMAIN" "$K_YEL" "Back to main menu" main_menu \
     "Add / Re-issue SSL Certificate|ssl_reissue" \
-    "View SSL Certificate Status|ssl_status"; }
+    "View SSL Certificate Status|ssl_status" \
+    "Set Preferred Public Host (domain/IP)|set_public_host"; }
 
 sub_antidetect() { _menu_screen sub_antidetect "ANTI-DETECTION" "$K_RED" "Back to main menu" main_menu \
     "Anti-leak / DNS Leak Protection|dns_leak_protect" \
@@ -495,6 +496,48 @@ service_action() {
 }
 
 gen_password() { tr -dc 'A-Za-z0-9@#$%' </dev/urandom | head -c 16; }
+
+upsert_config() {
+    local key=$1 value=$2 tmp found=0
+    mkdir -p "$CONFIG_DIR"
+    touch "$CONFIG_FILE"
+    tmp=$(mktemp)
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "$key="* ]]; then
+            echo "$key=$value" >> "$tmp"
+            found=1
+        else
+            echo "$line" >> "$tmp"
+        fi
+    done < "$CONFIG_FILE"
+    (( found == 0 )) && echo "$key=$value" >> "$tmp"
+    cat "$tmp" > "$CONFIG_FILE"
+    rm -f "$tmp"
+}
+
+get_public_host() {
+    local host
+    if [[ -f $CONFIG_FILE ]]; then
+        host=$(awk -F= '/^(public_host|squid_domain)=/ {v=$2} END{gsub(/^[ \t]+|[ \t]+$/, "", v); print v}' "$CONFIG_FILE")
+    fi
+    if [[ -n "$host" ]]; then
+        echo "$host"
+    else
+        get_server_ip
+    fi
+}
+
+# If IPv6 is disabled on the host, nginx configs containing [::] listeners fail to start.
+nginx_fix_ipv6_listeners() {
+    local ipv6_disabled
+    ipv6_disabled=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)
+    [[ "$ipv6_disabled" != "1" ]] && return 0
+
+    [[ -d /etc/nginx/sites-enabled ]] || return 0
+    sed -i '/listen \[::\]:80;/d; /listen \[::\]:443 ssl;/d; /listen \[::\]:443 ssl http2;/d' /etc/nginx/sites-enabled/* 2>/dev/null || true
+    sed -i '/listen \[::\]:80;/d; /listen \[::\]:443 ssl;/d; /listen \[::\]:443 ssl http2;/d' /etc/nginx/sites-available/* 2>/dev/null || true
+    log_info "IPv6 disabled: removed nginx [::] listen directives"
+}
 
 save_user() {
     local user=$1 pass=$2 type=$3
@@ -885,7 +928,10 @@ EOF
     log_ok "Squid running on port ${HTTP_PORT} (HTTP) and ${HTTPS_PORT} (HTTPS)"
     echo "squid_http=$HTTP_PORT" >> "$CONFIG_FILE"
     echo "squid_https=$HTTPS_PORT" >> "$CONFIG_FILE"
-    [[ -n "$DOMAIN" ]] && echo "squid_domain=$DOMAIN" >> "$CONFIG_FILE"
+    if [[ -n "$DOMAIN" ]]; then
+        upsert_config "squid_domain" "$DOMAIN"
+        upsert_config "public_host" "$DOMAIN"
+    fi
 
     # ── Show connection info ──────────────────────────────────
     local ip; ip=$(get_server_ip)
@@ -946,6 +992,7 @@ EOF
     # Enable site and reload nginx
     ln -sf "$NGINX_CONF" /etc/nginx/sites-enabled/proxymanager 2>/dev/null
     rm -f /etc/nginx/sites-enabled/default 2>/dev/null
+    nginx_fix_ipv6_listeners
     nginx -t >> "$LOG_DIR/install.log" 2>&1 && systemctl reload nginx
     log_ok "Nginx configured for $DOMAIN"
 
@@ -1028,6 +1075,7 @@ server {
     }
 }
 EOF
+    nginx_fix_ipv6_listeners
         nginx -t >> "$LOG_DIR/install.log" 2>&1 \
             && systemctl reload nginx \
             && log_ok "Nginx HTTPS proxy configured for $DOMAIN"
@@ -1412,7 +1460,7 @@ add_user() {
     save_user "$username" "$password" "$uchoice"
     set_expiry "$username" "$EXPIRY_EPOCH"
 
-    local ip; ip=$(get_server_ip)
+    local ip; ip=$(get_public_host)
     echo -e "\n${GREEN}${BOLD}╔══════════════════════════════════════════════╗"
     echo -e "║         USER CREATED SUCCESSFULLY           ║"
     echo -e "╠══════════════════════════════════════════════╣"
@@ -1658,7 +1706,7 @@ manage_services() {
 view_status() {
     banner
     echo -e "${CYAN}${BOLD}[11] Proxy Service Status${RESET}\n"
-    local ip; ip=$(get_server_ip)
+    local ip; ip=$(get_public_host)
 
     for svc in squid danted 3proxy; do
         if systemctl is-active --quiet "$svc" 2>/dev/null; then
@@ -1921,7 +1969,7 @@ EOF
 export_proxies() {
     banner
     echo -e "${CYAN}${BOLD}[19] Export Proxy List${RESET}\n"
-    local ip; ip=$(get_server_ip)
+    local ip; ip=$(get_public_host)
     echo "  1. host:port:user:pass"
     echo "  2. user:pass@host:port"
     echo "  3. http://user:pass@host:port"
@@ -2482,7 +2530,12 @@ EOF
     systemctl daemon-reload
     systemctl enable --now "$WEBMGR_SVC" >> "$LOG_DIR/install.log" 2>&1
 
-    local web_mode
+    local web_mode web_domain web_host
+    echo -ne "${YELLOW}Web domain for panel (Enter to use IP, e.g. panel.example.com): ${RESET}"; read -r web_domain
+    web_domain=$(echo "$web_domain" | tr '[:upper:]' '[:lower:]' | xargs)
+    web_host="_"
+    [[ -n "$web_domain" ]] && web_host="$web_domain"
+
     echo -e "\n${YELLOW}Expose web panel on:${RESET}"
     echo "  1. Port 80 (HTTP)"
     echo "  2. Port 443 (HTTPS self-signed)"
@@ -2498,12 +2551,12 @@ EOF
         cat > "$WEBMGR_NGINX" <<EOF
 server {
     listen 80;
-    server_name _;
+    server_name ${web_host};
     return 301 https://\$host\$request_uri;
 }
 server {
     listen 443 ssl;
-    server_name _;
+    server_name ${web_host};
     ssl_certificate /etc/ssl/proxymanager/web.crt;
     ssl_certificate_key /etc/ssl/proxymanager/web.key;
     location / {
@@ -2520,7 +2573,7 @@ EOF
         cat > "$WEBMGR_NGINX" <<EOF
 server {
     listen 80;
-    server_name _;
+    server_name ${web_host};
     location / {
         proxy_pass http://127.0.0.1:${WEBMGR_PORT};
         proxy_set_header Host \$host;
@@ -2533,6 +2586,8 @@ EOF
     fi
 
     ln -sf "$WEBMGR_NGINX" "$WEBMGR_NGINX_LINK"
+    rm -f /etc/nginx/sites-enabled/default 2>/dev/null
+    nginx_fix_ipv6_listeners
     nginx -t >> "$LOG_DIR/install.log" 2>&1 && systemctl restart nginx >> "$LOG_DIR/install.log" 2>&1
 
     local tgbot_token allow_chats
@@ -2575,10 +2630,18 @@ EOF
     proto="http"
     [[ "$web_mode" == "2" ]] && proto="https"
 
+    if [[ -n "$web_domain" ]]; then
+        upsert_config "public_host" "$web_domain"
+        upsert_config "web_domain" "$web_domain"
+    fi
+
+    local shown_host
+    shown_host=${web_domain:-$ip}
+
     echo -e "\n${GREEN}${BOLD}╔══════════════════════════════════════════════════════╗"
     echo -e "║      WEB/TG ACCOUNT MANAGER INSTALLED               ║"
     echo -e "╠══════════════════════════════════════════════════════╣"
-    echo -e "║  ${WHITE}Web URL     : ${GREEN}${proto}://$ip${GREEN}"
+    echo -e "║  ${WHITE}Web URL     : ${GREEN}${proto}://${shown_host}${GREEN}"
     echo -e "║  ${WHITE}Admin User  : ${GREEN}$admin_user${GREEN}"
     echo -e "║  ${WHITE}Admin Pass  : ${GREEN}$admin_pass${GREEN}"
     echo -e "║  ${WHITE}API Token   : ${GREEN}$api_token${GREEN}"
@@ -3307,7 +3370,8 @@ ssl_reissue() {
     [[ -f $CONFIG_FILE ]] && source "$CONFIG_FILE"
 
     setup_nginx_ssl "$DOMAIN" "$EMAIL"
-    echo "squid_domain=$DOMAIN" >> "$CONFIG_FILE"
+    upsert_config "squid_domain" "$DOMAIN"
+    upsert_config "public_host" "$DOMAIN"
 
     # Reload squid with new cert
     local squid_errors
@@ -3391,6 +3455,35 @@ ssl_status() {
         run-parts /etc/letsencrypt/renewal-hooks/deploy/ 2>/dev/null
         log_ok "Renewal attempted. Check output above."
     fi
+    press_enter
+}
+
+set_public_host() {
+    banner
+    echo -e "${CYAN}${BOLD}[28] Set Preferred Public Host${RESET}\n"
+    local current
+    current=$(get_public_host)
+    echo -e "Current host used in user details/exports: ${WHITE}${current}${RESET}"
+    echo -ne "${YELLOW}Enter domain or IP to use (e.g. proxy.example.com). Enter 'auto' to use detected public IP: ${RESET}"
+    local host
+    read -r host
+    host=$(echo "$host" | xargs)
+
+    if [[ -z "$host" ]]; then
+        log_warn "No value entered"
+        press_enter
+        return
+    fi
+
+    if [[ "$host" == "auto" ]]; then
+        upsert_config "public_host" ""
+        log_ok "Public host reset to auto-detected IP"
+        press_enter
+        return
+    fi
+
+    upsert_config "public_host" "$host"
+    log_ok "Preferred public host set to: $host"
     press_enter
 }
 
