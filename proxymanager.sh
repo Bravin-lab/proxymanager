@@ -399,6 +399,7 @@ sub_proxy() { _menu_screen sub_proxy "PROXY MANAGEMENT" "$K_PUR" "Back to main m
     "Test Proxy Connectivity|test_proxy" \
     "Install Web/TG Account Manager|install_web_tg_manager" \
     "Web/TG Manager Status|web_tg_status" \
+    "Fix Web Panel HTTPS (free SSL)|web_panel_ssl" \
     "Uninstall Web/TG Account Manager|uninstall_web_tg_manager" \
     "Uninstall All Proxies|uninstall_all"; }
 
@@ -2063,6 +2064,10 @@ import re
 import time
 import hashlib
 import subprocess
+import secrets
+import json
+import fcntl
+import string
 from pathlib import Path
 from flask import Flask, request, redirect, render_template_string, session, jsonify
 
@@ -2075,6 +2080,7 @@ EXPIRY_FILE = CONFIG_DIR / "expiry.list"
 SETTINGS_FILE = CONFIG_DIR / "settings.conf"
 SQUID_PASSWD = Path("/etc/squid/squid_passwd")
 PROXY3_USERS = Path("/etc/3proxy/users.cfg")
+TRIALS_FILE = CONFIG_DIR / "trials.json"
 
 
 def run(cmd):
@@ -2137,6 +2143,10 @@ def ensure_files():
 def set_expiry(user: str, days: int):
     now = int(time.time())
     exp = 0 if days <= 0 else now + (days * 86400)
+    set_expiry_at(user, exp)
+
+
+def set_expiry_at(user: str, exp: int):
     rows = []
     if EXPIRY_FILE.exists():
         for line in EXPIRY_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -2202,17 +2212,31 @@ def delete_user_everywhere(user: str):
     run(["systemctl", "reload", "3proxy"])
 
 
+def _exp_map():
+    m = {}
+    try:
+        for line in EXPIRY_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ":" in line:
+                u, e = line.split(":", 1)
+                if e.strip().isdigit():
+                    m[u] = int(e.strip())
+    except Exception:
+        pass
+    return m
+
+
 def list_users():
+    EXPS = _exp_map()
     rows = []
     if USERS_FILE.exists():
         for line in USERS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
             p = line.split(":", 3)
             if len(p) >= 4:
-                rows.append({"user": p[0], "pass": p[1], "type": p[2], "created": p[3]})
+                rows.append({"user": p[0], "pass": p[1], "type": p[2], "created": p[3], "exp": EXPS.get(p[0], 0)})
     return rows
 
 
-def create_account(user: str, password: str, ptype: str, days: int):
+def create_account(user: str, password: str, ptype: str, days: int, seconds: int = 0):
     if not valid_user(user):
         return False, "Invalid username. Allowed: A-Z a-z 0-9 . _ - (3..32 chars)"
     if not password:
@@ -2231,46 +2255,132 @@ def create_account(user: str, password: str, ptype: str, days: int):
     if ptype in {"3proxy", "all"}:
         add_3proxy(user, password)
     save_user_record(user, password, ptype)
-    set_expiry(user, days)
+    if seconds > 0:
+        set_expiry_at(user, int(time.time()) + seconds)
+    else:
+        set_expiry(user, days)
     return True, "Account created"
+
+
+UI_CSS = """
+
+:root{color-scheme:light;--bg:#f4f5f7;--surface:#fff;--surface2:#f8f9fa;--line:#e2e5e9;--text:#1f2328;--muted:#68707b;--orange:#f6821f;--orange-btn:#d4650a;--orange-btn-h:#bb5707;--orange-soft:#fff1e3;--orange-ink:#b34f00;--blue:#0a5bd3;--ok:#18794e;--ok-bg:#e4f5ec;--warn:#9a5700;--warn-bg:#fff1d6;--bad:#c4262e;--bad-bg:#fde8ea;--shadow:0 1px 2px rgba(16,24,40,.06)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#101112;--surface:#1a1b1d;--surface2:#212225;--line:#2e3033;--text:#ececee;--muted:#9a9fa8;--orange-soft:#2d1d0f;--orange-ink:#ffb066;--blue:#6aa6ff;--ok:#4cc38a;--ok-bg:#12281d;--warn:#f0b04c;--warn-bg:#2d2310;--bad:#ff7b84;--bad-bg:#2e1519;--shadow:none}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101112;--surface:#1a1b1d;--surface2:#212225;--line:#2e3033;--text:#ececee;--muted:#9a9fa8;--orange-soft:#2d1d0f;--orange-ink:#ffb066;--blue:#6aa6ff;--ok:#4cc38a;--ok-bg:#12281d;--warn:#f0b04c;--warn-bg:#2d2310;--bad:#ff7b84;--bad-bg:#2e1519;--shadow:none}
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font:14px/1.5 'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
+.mono{font-family:'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace;font-size:13px}
+.muted{color:var(--muted)}
+.k{color:var(--muted);font-size:12px}
+.sp{flex:1}
+.brk{word-break:break-all}
+.topbar{height:56px;background:var(--surface);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;padding:0 20px;position:sticky;top:0;z-index:20}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:15px}
+.logo{width:28px;height:28px;border-radius:7px;background:linear-gradient(135deg,#f6821f,#fbad41);display:grid;place-items:center;color:#fff;font-weight:700;font-size:12px}
+.shell{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:calc(100vh - 56px)}
+.side{background:var(--surface);border-right:1px solid var(--line);padding:16px 10px;position:sticky;top:56px;align-self:start;height:calc(100vh - 56px)}
+.nav a{display:block;padding:8px 12px;border-radius:6px;color:var(--text);text-decoration:none;font-weight:500;margin-bottom:2px}
+.nav a:hover{background:var(--surface2)}
+.nav a.active{background:var(--orange-soft);color:var(--orange-ink)}
+.main{padding:24px;max-width:1180px;width:100%}
+.main h1{font-size:22px;font-weight:600;margin:0 0 2px}
+.sub{margin:0 0 18px;color:var(--muted)}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:14px 16px;box-shadow:var(--shadow)}
+.stat .v{font-size:26px;font-weight:600;line-height:1.2}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow);margin-bottom:16px}
+.card-h{padding:14px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.card-h h2{font-size:15px;margin:0;font-weight:600;display:flex;align-items:center;gap:8px}
+.card-b{padding:16px}
+.eps{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
+.ep{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:var(--surface2)}
+.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;align-items:end}
+.inline{display:flex;gap:6px}
+.chips{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+label{display:block;font-size:12px;font-weight:500;margin:0 0 6px;color:var(--muted)}
+input,select{height:36px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);font:inherit;width:100%}
+input:focus,select:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px rgba(10,91,211,.18)}
+.btn{height:36px;padding:0 14px;border-radius:6px;border:1px solid var(--line);background:var(--surface);color:var(--text);font:inherit;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;text-decoration:none;white-space:nowrap}
+.btn:hover{background:var(--surface2)}
+.btn-primary{background:var(--orange-btn);border-color:var(--orange-btn);color:#fff}
+.btn-primary:hover{background:var(--orange-btn-h);border-color:var(--orange-btn-h)}
+.btn-danger{color:var(--bad)}
+.btn-danger:hover{background:var(--bad-bg)}
+.btn-sm{height:28px;padding:0 10px;font-size:12px}
+.btn-block{width:100%}
+.tbl-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th{font-size:12px;color:var(--muted);font-weight:500;text-align:left;padding:10px 16px;background:var(--surface2);border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:12px 16px;border-bottom:1px solid var(--line);vertical-align:middle}
+tbody tr:hover td{background:var(--surface2)}
+tbody tr:last-child td{border-bottom:0}
+.act{text-align:right;white-space:nowrap}
+.inl{display:inline}
+.empty{text-align:center;color:var(--muted);padding:28px}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:500;background:var(--surface2);border:1px solid var(--line);color:var(--muted)}
+.badge.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}
+.badge.warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}
+.badge.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}
+.badge.ok::before,.badge.warn::before,.badge.bad::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+.alert{padding:10px 12px;border-radius:6px;font-size:13px;margin-bottom:12px;border:1px solid}
+.alert.bad{background:var(--bad-bg);color:var(--bad);border-color:var(--bad)}
+.toast{position:fixed;right:20px;bottom:20px;background:#1f2328;color:#fff;padding:10px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;pointer-events:none;z-index:50}
+.toast.show{opacity:1;transform:none}
+.center{display:grid;place-items:center;padding:20px}
+.auth-card{width:min(440px,100%);background:var(--surface);border:1px solid var(--line);border-top:3px solid var(--orange);border-radius:12px;padding:28px;box-shadow:0 8px 30px rgba(16,24,40,.08)}
+.auth-card h1{font-size:20px;margin:18px 0 4px}
+.auth-card p{margin:0 0 14px}
+.auth-card label{margin-top:12px}
+.auth-brand{display:flex;align-items:center;gap:10px;font-weight:600}
+.kv{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--line);border-radius:6px;background:var(--surface2);margin-top:8px}
+.kv .k{width:78px;flex:none}
+.kv .mono{flex:1;min-width:0;word-break:break-all}
+@media (max-width:900px){.shell{grid-template-columns:1fr}.side{display:none}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:560px){.main{padding:14px}.topbar{padding:0 12px}td,th{padding:10px 12px}}
+
+"""
+
+def _ui_host():
+    host = ""
+    try:
+        if SETTINGS_FILE.exists():
+            for line in SETTINGS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("public_host=") or line.startswith("squid_domain="):
+                    host = line.split("=", 1)[1].strip() or host
+    except Exception:
+        pass
+    return host or request.host.split(":")[0]
+
+
+@APP.context_processor
+def _ui_ctx():
+    return {"ui_css": UI_CSS, "has_trial": "trial_new" in APP.view_functions, "px_host": _ui_host()}
 
 
 LOGIN_HTML = """
 <!doctype html>
-<html>
+<html lang='en'>
 <head>
-<meta charset=\"utf-8\">
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-<title>Proxy Manager Login</title>
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@500&display=swap');
-:root{--bg:#0b1220;--bg2:#101b2e;--card:#111c30;--edge:#2d3f5d;--text:#e9eef8;--muted:#9fb0cc;--orange:#f48120;--orange2:#ff9e4a;--danger:#ff7f7f}
-*{box-sizing:border-box}
-body{margin:0;min-height:100vh;background:radial-gradient(1200px 600px at 10% -10%,#22375b 0%,transparent 60%),radial-gradient(1000px 500px at 90% 110%,#3a2715 0%,transparent 60%),linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text);font-family:'Space Grotesk',sans-serif;display:grid;place-items:center;padding:20px}
-.shell{width:min(420px,100%);background:linear-gradient(180deg,rgba(244,129,32,.14),rgba(17,28,48,.95) 24%);border:1px solid var(--edge);border-radius:18px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
-.brand{display:flex;align-items:center;gap:12px;margin-bottom:12px}
-.flare{width:34px;height:34px;border-radius:50%;background:conic-gradient(from 220deg,var(--orange),var(--orange2),#ffd7af,var(--orange));box-shadow:0 0 0 5px rgba(244,129,32,.14)}
-.title{font-weight:700;letter-spacing:.3px}
-.subtitle{margin:2px 0 18px;color:var(--muted);font-size:13px}
-.error{background:rgba(255,127,127,.13);border:1px solid rgba(255,127,127,.45);color:#ffd4d4;border-radius:10px;padding:8px 10px;margin-bottom:10px}
-label{display:block;font-size:12px;color:var(--muted);margin:8px 0 6px}
-input{width:100%;padding:11px 12px;border-radius:10px;border:1px solid var(--edge);background:#0b1528;color:var(--text);outline:none}
-input:focus{border-color:var(--orange);box-shadow:0 0 0 3px rgba(244,129,32,.2)}
-button{margin-top:14px;width:100%;padding:11px 12px;border:0;border-radius:10px;background:linear-gradient(90deg,var(--orange),var(--orange2));color:#2c1601;font-weight:700;cursor:pointer}
-.mono{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--muted);margin-top:10px}
-</style>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<meta name='robots' content='noindex,nofollow'>
+<title>Sign in - Proxy Manager</title>
+<link rel='stylesheet' href='https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap'>
+<script>try{var t=localStorage.getItem('pm-theme');if(t)document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
+<style>{{ ui_css|safe }}</style>
 </head>
-<body>
-<form class=\"shell\" method=\"post\">
-    <div class=\"brand\"><div class=\"flare\"></div><div class=\"title\">Proxy Manager Control</div></div>
-    <p class=\"subtitle\">Cloud edge style admin panel</p>
-    {% if err %}<div class=\"error\">{{err}}</div>{% endif %}
-    <label>Admin User</label>
-    <input name=\"user\" placeholder=\"admin\" autocomplete=\"username\">
-    <label>Admin Password</label>
-    <input type=\"password\" name=\"pass\" placeholder=\"password\" autocomplete=\"current-password\">
-    <button>Sign In</button>
-    <div class=\"mono\">proxymanager / secure session</div>
+<body class='center'>
+<form class='auth-card' method='post'>
+  <div class='auth-brand'><div class='logo'>PM</div><span>Proxy Manager</span></div>
+  <h1>Sign in</h1>
+  <p class='muted'>Use your admin credentials to continue.</p>
+  {% if err %}<div class='alert bad'>{{ err }}</div>{% endif %}
+  <label for='u'>Username</label>
+  <input id='u' name='user' autocomplete='username' autofocus>
+  <label for='p'>Password</label>
+  <input id='p' type='password' name='pass' autocomplete='current-password'>
+  <button class='btn btn-primary btn-block' style='margin-top:18px'>Sign in</button>
 </form>
 </body>
 </html>
@@ -2279,93 +2389,190 @@ button{margin-top:14px;width:100%;padding:11px 12px;border:0;border-radius:10px;
 
 DASH_HTML = """
 <!doctype html>
-<html>
+<html lang='en'>
 <head>
-<meta charset=\"utf-8\">
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-<title>Proxy Manager Web</title>
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@500&display=swap');
-:root{--bg:#0a1322;--bg2:#0e1a31;--card:#111f38;--line:#2a3e61;--text:#eaf1ff;--muted:#9eb3d6;--orange:#f48120;--orange2:#ffad66;--red:#f06666;--ok:#a5ffd6}
-*{box-sizing:border-box}
-body{margin:0;font-family:'Space Grotesk',sans-serif;background:radial-gradient(1200px 500px at 0% 0%,#20345a 0%,transparent 65%),radial-gradient(1000px 500px at 100% 100%,#3e2a18 0%,transparent 60%),linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text)}
-.wrap{max-width:1100px;margin:26px auto;padding:0 14px}
-.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:linear-gradient(180deg,rgba(244,129,32,.15),rgba(17,31,56,.95) 30%);border:1px solid var(--line);border-radius:18px;padding:16px 18px;margin-bottom:14px;box-shadow:0 16px 42px rgba(0,0,0,.35)}
-.brand{display:flex;align-items:center;gap:12px}
-.flare{width:30px;height:30px;border-radius:50%;background:conic-gradient(from 220deg,var(--orange),var(--orange2),#ffe0bf,var(--orange));box-shadow:0 0 0 5px rgba(244,129,32,.14)}
-.ttl{font-weight:700;letter-spacing:.35px}
-.sub{font-size:12px;color:var(--muted)}
-.logout{border:1px solid var(--line);padding:9px 12px;border-radius:10px;color:#ffd9b2;text-decoration:none;background:#0f1f3a}
-.grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px}
-.card{grid-column:span 12;background:rgba(17,31,56,.94);border:1px solid var(--line);border-radius:14px;padding:14px}
-.ports{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
-.pill{font-family:'JetBrains Mono',monospace;font-size:11px;padding:6px 8px;border-radius:999px;background:#0d192f;border:1px solid #31486f;color:#c5d6f1}
-.msg{margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(165,255,214,.12);border:1px solid rgba(165,255,214,.45);color:var(--ok)}
-.row{display:grid;grid-template-columns:2fr 2fr 1.3fr 1.5fr auto;gap:8px}
-input,select{width:100%;padding:10px 11px;border-radius:10px;border:1px solid var(--line);background:#0d1a31;color:var(--text);outline:none}
-input:focus,select:focus{border-color:var(--orange);box-shadow:0 0 0 3px rgba(244,129,32,.2)}
-button{padding:10px 12px;border:0;border-radius:10px;background:linear-gradient(90deg,var(--orange),var(--orange2));color:#341a02;font-weight:700;cursor:pointer}
-button.danger{background:linear-gradient(90deg,#d94f4f,#ff8989);color:#fff}
-table{width:100%;border-collapse:collapse;font-size:14px}
-th,td{padding:9px;border-bottom:1px solid #253b61;text-align:left}
-th{color:#d0def5;font-size:12px;text-transform:uppercase;letter-spacing:.5px}
-.mono{font-family:'JetBrains Mono',monospace;font-size:12px}
-@media (max-width:900px){.row{grid-template-columns:1fr 1fr}.row button{grid-column:span 2}}
-@media (max-width:640px){.row{grid-template-columns:1fr}.row button{grid-column:auto}}
-</style>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<meta name='robots' content='noindex,nofollow'>
+<title>Proxy Manager</title>
+<link rel='stylesheet' href='https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap'>
+<script>try{var t=localStorage.getItem('pm-theme');if(t)document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
+<style>{{ ui_css|safe }}</style>
 </head>
 <body>
-<div class=\"wrap\">
-    <div class=\"top\">
-        <div class=\"brand\"><div class=\"flare\"></div><div><div class=\"ttl\">Proxy Manager Web Console</div><div class=\"sub\">Cloud edge inspired control plane</div></div></div>
-        <a class=\"logout\" href=\"/logout\">Logout</a>
+<header class='topbar'>
+  <div class='brand'><div class='logo'>PM</div><span>Proxy Manager</span></div>
+  <div class='sp'></div>
+  <button class='btn btn-sm' id='themeBtn' type='button'>Theme</button>
+  <a class='btn btn-sm' href='/logout'>Log out</a>
+</header>
+<div class='shell'>
+  <nav class='side'>
+    <div class='nav'>
+      <a href='#overview' class='active'>Overview</a>
+      <a href='#create'>Create account</a>
+      {% if has_trial %}<a href='#trial'>Trial links</a>{% endif %}
+      <a href='#users'>Users</a>
+    </div>
+  </nav>
+  <main class='main' data-host='{{ px_host }}' data-http='{{ ports.HTTP_PORT }}' data-socks='{{ ports.SOCKS5_PORT }}' data-p3='{{ ports.PROXY3_HTTP }}'>
+    <h1 id='overview'>Overview</h1>
+    <p class='sub'>Manage proxy accounts, expiry and trial links.</p>
+
+    <div class='stats'>
+      <div class='stat'><div class='k'>Total users</div><div class='v' id='sTotal'>0</div></div>
+      <div class='stat'><div class='k'>Trial accounts</div><div class='v' id='sTrial'>0</div></div>
+      <div class='stat'><div class='k'>Expiring in 24h</div><div class='v' id='sSoon'>0</div></div>
+      <div class='stat'><div class='k'>Never expire</div><div class='v' id='sNever'>0</div></div>
     </div>
 
-    <div class=\"grid\">
-        <div class=\"card\">
-            <div class=\"ttl\">Port Map</div>
-            <div class=\"ports\">
-                <span class=\"pill\">HTTP {{ports.HTTP_PORT}}</span>
-                <span class=\"pill\">SOCKS5 {{ports.SOCKS5_PORT}}</span>
-                <span class=\"pill\">3proxy HTTP {{ports.PROXY3_HTTP}}</span>
-                <span class=\"pill\">3proxy SOCKS {{ports.PROXY3_SOCKS}}</span>
-            </div>
-        </div>
-
-        <div class=\"card\">
-            <div class=\"ttl\">Create Account</div>
-            {% if msg %}<div class=\"msg\">{{msg}}</div>{% endif %}
-            <form method=\"post\" action=\"/create\" class=\"row\" style=\"margin-top:10px\">
-                <input name=\"user\" placeholder=\"username\" required>
-                <input name=\"pass\" placeholder=\"password\" required>
-                <select name=\"ptype\"><option value=\"all\">all</option><option value=\"squid\">squid</option><option value=\"dante\">dante</option><option value=\"3proxy\">3proxy</option></select>
-                <input name=\"days\" placeholder=\"expiry days (0=never)\" value=\"0\">
-                <button>Create</button>
-            </form>
-        </div>
-
-        <div class=\"card\">
-            <div class=\"ttl\">Current Users</div>
-            <table>
-                <tr><th>User</th><th>Password</th><th>Type</th><th>Created</th><th>Action</th></tr>
-                {% for u in users %}
-                <tr>
-                    <td class=\"mono\">{{u.user}}</td>
-                    <td class=\"mono\">{{u.pass}}</td>
-                    <td>{{u.type}}</td>
-                    <td>{{u.created}}</td>
-                    <td>
-                        <form method=\"post\" action=\"/delete\" onsubmit=\"return confirm('Delete '+ '{{u.user}}' + '?')\">
-                            <input type=\"hidden\" name=\"user\" value=\"{{u.user}}\">
-                            <button class=\"danger\">Delete</button>
-                        </form>
-                    </td>
-                </tr>
-                {% endfor %}
-            </table>
-        </div>
+    <div class='card'>
+      <div class='card-h'><h2>Connection endpoints</h2><span class='muted'>Host <span class='mono'>{{ px_host }}</span></span></div>
+      <div class='card-b eps'>
+        <div class='ep'><div><div class='k'>HTTP (Squid)</div><div class='mono'>{{ px_host }}:{{ ports.HTTP_PORT }}</div></div><button type='button' class='btn btn-sm' data-copy='{{ px_host }}:{{ ports.HTTP_PORT }}'>Copy</button></div>
+        <div class='ep'><div><div class='k'>SOCKS5 (Dante)</div><div class='mono'>{{ px_host }}:{{ ports.SOCKS5_PORT }}</div></div><button type='button' class='btn btn-sm' data-copy='{{ px_host }}:{{ ports.SOCKS5_PORT }}'>Copy</button></div>
+        <div class='ep'><div><div class='k'>HTTP (3proxy)</div><div class='mono'>{{ px_host }}:{{ ports.PROXY3_HTTP }}</div></div><button type='button' class='btn btn-sm' data-copy='{{ px_host }}:{{ ports.PROXY3_HTTP }}'>Copy</button></div>
+        <div class='ep'><div><div class='k'>SOCKS5 (3proxy)</div><div class='mono'>{{ px_host }}:{{ ports.PROXY3_SOCKS }}</div></div><button type='button' class='btn btn-sm' data-copy='{{ px_host }}:{{ ports.PROXY3_SOCKS }}'>Copy</button></div>
+      </div>
     </div>
+
+    <div class='card' id='create'>
+      <div class='card-h'><h2>Create account</h2></div>
+      <div class='card-b'>
+        <form method='post' action='/create' class='fgrid'>
+          <div><label for='nu'>Username</label><input id='nu' name='user' placeholder='e.g. client01' required></div>
+          <div><label for='pw'>Password</label><div class='inline'><input id='pw' name='pass' placeholder='password' required><button type='button' class='btn' id='genBtn'>Generate</button></div></div>
+          <div><label for='pt'>Proxy type</label><select id='pt' name='ptype'><option value='all'>All</option><option value='squid'>Squid (HTTP)</option><option value='dante'>Dante (SOCKS5)</option><option value='3proxy'>3proxy</option></select></div>
+          <div><label for='days'>Expiry (days, 0 = never)</label><input id='days' name='days' value='0' inputmode='numeric'>
+            <div class='chips'><button type='button' class='btn btn-sm' data-days='0'>Never</button><button type='button' class='btn btn-sm' data-days='1'>1 day</button><button type='button' class='btn btn-sm' data-days='7'>7 days</button><button type='button' class='btn btn-sm' data-days='30'>30 days</button></div>
+          </div>
+          <div><button class='btn btn-primary'>Create account</button></div>
+        </form>
+      </div>
+    </div>
+
+    {% if has_trial %}
+    <div class='card' id='trial'>
+      <div class='card-h'><h2>One-time trial link</h2><span class='muted'>Single use. The account is removed automatically.</span></div>
+      <div class='card-b'>
+        <form method='post' action='/trial/new' class='fgrid'>
+          <div><label for='th'>Trial length</label><input id='th' name='duration' value='1h' placeholder='e.g. 30m, 2h, 1d' autocomplete='off'><div class='chips'><button type='button' class='btn btn-sm' data-dur='30m'>30 min</button><button type='button' class='btn btn-sm' data-dur='1h'>1 h</button><button type='button' class='btn btn-sm' data-dur='6h'>6 h</button><button type='button' class='btn btn-sm' data-dur='1d'>1 day</button><button type='button' class='btn btn-sm' data-dur='3d'>3 days</button></div></div>
+          <div><button class='btn btn-primary'>Generate link</button></div>
+        </form>
+        {% if trial_url %}
+        <div class='ep' style='margin-top:12px'><span class='mono brk'>{{ trial_url }}</span><button type='button' class='btn btn-sm' data-copy='{{ trial_url }}'>Copy link</button></div>
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+
+    <div class='card' id='users'>
+      <div class='card-h'>
+        <h2>Users <span class='badge' id='ucount'>{{ users|length }}</span></h2>
+        <input id='q' type='search' placeholder='Search users...' style='max-width:240px'>
+      </div>
+      <div class='tbl-wrap'>
+        <table>
+          <thead><tr><th>User</th><th>Password</th><th>Type</th><th>Expires</th><th>Created</th><th></th></tr></thead>
+          <tbody>
+          {% set tmap = {'1':'Squid','2':'Dante','3':'3proxy','4':'All','squid':'Squid','dante':'Dante','3proxy':'3proxy','all':'All'} %}
+          {% for u in users %}
+          <tr data-user='{{ u.user }}' data-pass='{{ u.pass }}' data-type='{{ u.type }}' data-exp='{{ u.exp or 0 }}'>
+            <td class='mono'>{{ u.user }}</td>
+            <td><span class='mono pw'>........</span> <button type='button' class='btn btn-sm' data-act='reveal'>Show</button></td>
+            <td><span class='badge'>{{ tmap.get(u.type, u.type) }}</span></td>
+            <td><span class='badge exp'>Never</span></td>
+            <td class='muted'>{{ u.created }}</td>
+            <td class='act'>
+              <button type='button' class='btn btn-sm' data-act='copyurl'>Copy URL</button>
+              <form method='post' action='/delete' class='inl' data-confirm='{{ u.user }}'><input type='hidden' name='user' value='{{ u.user }}'><button class='btn btn-sm btn-danger'>Delete</button></form>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan='6' class='empty'>No users yet. Create one above.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </main>
 </div>
+<div id='toast' class='toast'></div>
+<script>
+(function(){
+var $=function(s,r){return (r||document).querySelector(s)};
+var $$=function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))};
+function toast(m){var t=$('#toast');if(!m)return;t.textContent=m;t.classList.add('show');setTimeout(function(){t.classList.remove('show')},3200)}
+function copy(txt){
+  function fb(){var a=document.createElement('textarea');a.value=txt;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();try{document.execCommand('copy');toast('Copied')}catch(e){toast('Copy failed')}document.body.removeChild(a)}
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){toast('Copied')},fb)}else{fb()}
+}
+var msg={{ msg|tojson }};
+if(msg){toast(msg)}
+
+$('#themeBtn').addEventListener('click',function(){
+  var r=document.documentElement,cur=r.getAttribute('data-theme');
+  if(!cur){cur=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}
+  var n=cur==='dark'?'light':'dark';
+  r.setAttribute('data-theme',n);
+  try{localStorage.setItem('pm-theme',n)}catch(e){}
+});
+
+$('#genBtn').addEventListener('click',function(){
+  var c='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789',a=new Uint32Array(14),s='';
+  crypto.getRandomValues(a);
+  for(var i=0;i<a.length;i++){s+=c.charAt(a[i]%c.length)}
+  $('#pw').value=s;
+});
+$$('[data-days]').forEach(function(b){b.addEventListener('click',function(){$('#days').value=b.getAttribute('data-days')})});
+$$('[data-dur]').forEach(function(b){b.addEventListener('click',function(){$('#th').value=b.getAttribute('data-dur')})});
+
+var main=$('.main'),H=main.getAttribute('data-host');
+var P={http:main.getAttribute('data-http'),socks:main.getAttribute('data-socks'),p3:main.getAttribute('data-p3')};
+var now=Math.floor(Date.now()/1000),rows=$$('tr[data-user]');
+function left(s){var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60);return d>0?d+'d '+h+'h':(h>0?h+'h '+m+'m':Math.max(m,1)+'m')}
+var tot=0,trial=0,soon=0,never=0;
+rows.forEach(function(r){
+  var e=parseInt(r.getAttribute('data-exp'),10)||0,b=$('.exp',r);
+  tot++;
+  if(r.getAttribute('data-user').indexOf('trial')===0){trial++}
+  if(!e){b.textContent='Never';never++}
+  else if(e<=now){b.textContent='Expired';b.className='badge bad exp'}
+  else{var s=e-now;b.textContent=left(s)+' left';b.className='badge '+(s<86400?'warn':'ok')+' exp';if(s<86400){soon++}}
+  b.title=e?new Date(e*1000).toLocaleString():'No expiry';
+});
+$('#sTotal').textContent=tot;$('#sTrial').textContent=trial;$('#sSoon').textContent=soon;$('#sNever').textContent=never;
+
+document.addEventListener('click',function(ev){
+  var c=ev.target.closest('[data-copy]');
+  if(c){copy(c.getAttribute('data-copy'));return}
+  var a=ev.target.closest('[data-act]');
+  if(!a){return}
+  var r=a.closest('tr'),act=a.getAttribute('data-act');
+  if(act==='reveal'){
+    var pw=$('.pw',r);
+    if(a.textContent==='Show'){pw.textContent=r.getAttribute('data-pass');a.textContent='Hide'}
+    else{pw.textContent='........';a.textContent='Show'}
+  }
+  if(act==='copyurl'){
+    var t=r.getAttribute('data-type'),u=encodeURIComponent(r.getAttribute('data-user')),p=encodeURIComponent(r.getAttribute('data-pass')),url;
+    if(t==='2'||t==='dante'){url='socks5://'+u+':'+p+'@'+H+':'+P.socks}
+    else if(t==='3'||t==='3proxy'){url='http://'+u+':'+p+'@'+H+':'+P.p3}
+    else{url='http://'+u+':'+p+'@'+H+':'+P.http}
+    copy(url);
+  }
+});
+document.addEventListener('submit',function(ev){
+  var f=ev.target;
+  if(f.hasAttribute('data-confirm')&&!confirm('Delete user '+f.getAttribute('data-confirm')+'? This removes it from all proxies.')){ev.preventDefault()}
+});
+$('#q').addEventListener('input',function(){
+  var v=this.value.toLowerCase();
+  rows.forEach(function(r){r.style.display=r.getAttribute('data-user').toLowerCase().indexOf(v)>-1?'':'none'});
+});
+$$('.nav a').forEach(function(a){a.addEventListener('click',function(){$$('.nav a').forEach(function(x){x.classList.remove('active')});a.classList.add('active')})});
+})();
+</script>
 </body>
 </html>
 """
@@ -2398,7 +2605,7 @@ def index():
     nxt = require_login()
     if nxt:
         return nxt
-    return render_template_string(DASH_HTML, users=list_users(), ports=get_ports(), msg=request.args.get("msg", ""))
+    return render_template_string(DASH_HTML, users=list_users(), ports=get_ports(), msg=request.args.get("msg", ""), trial_url=trial_url_from_args())
 
 
 @APP.route("/create", methods=["POST"])
@@ -2461,6 +2668,236 @@ def api_list_users():
     return jsonify({"ok": True, "users": list_users()})
 
 
+# ---------------- one-time trial links ----------------
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+
+
+def _trials_read():
+    try:
+        return json.loads(TRIALS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _trials_locked(fn):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(str(TRIALS_FILE) + ".lock", "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = _trials_read()
+        result = fn(data)
+        tmp = str(TRIALS_FILE) + ".tmp"
+        Path(tmp).write_text(json.dumps(data), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, TRIALS_FILE)
+        return result
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+MIN_TRIAL = 300            # 5 minutes
+MAX_TRIAL = 30 * 86400     # 30 days
+DUR_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$")
+
+
+def parse_duration(text, default_unit="h"):
+    """Returns (seconds, "") or (None, error). Bare number = hours."""
+    m = DUR_RE.match(str(text or ""))
+    if not m:
+        return None, "Invalid duration. Use e.g. 30m, 2h or 1d"
+    unit = (m.group(2) or default_unit).lower()
+    if unit in ("m", "min", "mins", "minute", "minutes"):
+        mult = 60
+    elif unit in ("h", "hr", "hrs", "hour", "hours"):
+        mult = 3600
+    elif unit in ("d", "day", "days"):
+        mult = 86400
+    else:
+        return None, "Invalid duration. Use e.g. 30m, 2h or 1d"
+    secs = int(float(m.group(1)) * mult)
+    if secs < MIN_TRIAL or secs > MAX_TRIAL:
+        return None, "Duration must be between 5 minutes and 30 days"
+    return secs, ""
+
+
+def fmt_dur(sec):
+    sec = int(sec)
+    if sec % 86400 == 0:
+        n, u = sec // 86400, "day"
+    elif sec % 3600 == 0:
+        n, u = sec // 3600, "hour"
+    else:
+        n, u = max(1, round(sec / 60)), "minute"
+    return f"{n} {u}" + ("" if n == 1 else "s")
+
+
+def fmt_left(sec):
+    tm = (max(0, int(sec)) + 59) // 60
+    d, rem = divmod(tm, 1440)
+    h, m = divmod(rem, 60)
+    out = []
+    if d:
+        out.append(f"{d}d")
+    if h:
+        out.append(f"{h}h")
+    if m or not out:
+        out.append(f"{m}m")
+    return " ".join(out)
+
+
+def new_trial_token(seconds):
+    seconds = max(MIN_TRIAL, min(int(seconds), MAX_TRIAL))
+    token = secrets.token_urlsafe(16)
+
+    def op(d):
+        d[token] = {"created": int(time.time()), "seconds": seconds, "used": False}
+
+    _trials_locked(op)
+    return token
+
+
+def public_base():
+    return os.environ.get("PM_PUBLIC_URL", "").rstrip("/") or request.host_url.rstrip("/")
+
+
+def proxy_host():
+    host = ""
+    if SETTINGS_FILE.exists():
+        for line in SETTINGS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("public_host=") or line.startswith("squid_domain="):
+                host = line.split("=", 1)[1].strip() or host
+    return host or request.host.split(":")[0]
+
+
+def trial_url_from_args():
+    t = request.args.get("trial", "")
+    return f"{public_base()}/t/{t}" if TOKEN_RE.match(t) else ""
+
+
+TRIAL_HTML = """
+<!doctype html>
+<html lang='en'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<meta name='robots' content='noindex,nofollow'>
+<title>Free Proxy Trial</title>
+<link rel='stylesheet' href='https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap'>
+<script>try{var t=localStorage.getItem('pm-theme');if(t)document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
+<style>{{ ui_css|safe }}</style>
+</head>
+<body class='center'>
+<div class='auth-card' style='width:min(520px,100%)'>
+  <div class='auth-brand'><div class='logo'>PM</div><span>Proxy Manager</span></div>
+{% if state == 'ready' %}
+  <h1>Start your free {{ dur_label }} trial</h1>
+  <p class='muted'>This link works once. Your trial starts when you press the button and ends automatically.</p>
+  <form method='post'><button class='btn btn-primary btn-block'>Start my trial</button></form>
+{% elif state == 'active' %}
+  <h1>Your trial is active</h1>
+  <p class='muted'>Time left: {{ left_label }}. Save these details now.</p>
+  <div class='kv'><span class='k'>Host</span><span class='mono'>{{ host }}</span><button type='button' class='btn btn-sm' data-copy='{{ host }}'>Copy</button></div>
+  <div class='kv'><span class='k'>Username</span><span class='mono'>{{ rec.user }}</span><button type='button' class='btn btn-sm' data-copy='{{ rec.user }}'>Copy</button></div>
+  <div class='kv'><span class='k'>Password</span><span class='mono'>{{ rec.password }}</span><button type='button' class='btn btn-sm' data-copy='{{ rec.password }}'>Copy</button></div>
+  <div class='kv'><span class='k'>HTTP</span><span class='mono'>http://{{ rec.user }}:{{ rec.password }}@{{ host }}:{{ ports.HTTP_PORT }}</span><button type='button' class='btn btn-sm' data-copy='http://{{ rec.user }}:{{ rec.password }}@{{ host }}:{{ ports.HTTP_PORT }}'>Copy</button></div>
+  <div class='kv'><span class='k'>SOCKS5</span><span class='mono'>socks5://{{ rec.user }}:{{ rec.password }}@{{ host }}:{{ ports.SOCKS5_PORT }}</span><button type='button' class='btn btn-sm' data-copy='socks5://{{ rec.user }}:{{ rec.password }}@{{ host }}:{{ ports.SOCKS5_PORT }}'>Copy</button></div>
+{% elif state == 'expired' %}
+  <h1>Trial ended</h1>
+  <p class='muted'>This trial has finished and cannot be created again. Contact the seller for a full account.</p>
+{% elif state == 'error' %}
+  <h1>Something went wrong</h1>
+  <p class='muted'>The trial could not be created. Try again shortly or contact the seller.</p>
+{% else %}
+  <h1>Link not valid</h1>
+  <p class='muted'>This link does not exist.</p>
+{% endif %}
+</div>
+<div id='toast' class='toast'></div>
+<script>
+document.addEventListener('click',function(ev){
+  var c=ev.target.closest('[data-copy]');
+  if(!c){return}
+  var txt=c.getAttribute('data-copy'),t=document.getElementById('toast');
+  function done(m){t.textContent=m;t.classList.add('show');setTimeout(function(){t.classList.remove('show')},2500)}
+  function fb(){var a=document.createElement('textarea');a.value=txt;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();try{document.execCommand('copy');done('Copied')}catch(e){done('Copy failed')}document.body.removeChild(a)}
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){done('Copied')},fb)}else{fb()}
+});
+</script>
+</body>
+</html>
+"""
+
+
+@APP.route("/trial/new", methods=["POST"])
+def trial_new():
+    nxt = require_login()
+    if nxt:
+        return nxt
+    raw = request.form.get("duration") or request.form.get("hours") or "1h"
+    secs, err = parse_duration(raw)
+    if err:
+        return redirect("/?msg=" + err)
+    return redirect("/?trial=" + new_trial_token(secs))
+
+
+@APP.route("/api/trial_link", methods=["POST"])
+def api_trial_link():
+    if not check_api():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    data = request.get_json(silent=True) or {}
+    raw = data.get("duration") or data.get("hours") or "1h"
+    secs, err = parse_duration(raw)
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    return jsonify({"ok": True, "url": f"{public_base()}/t/{new_trial_token(secs)}", "seconds": secs})
+
+
+@APP.route("/t/<token>", methods=["GET", "POST"])
+def trial_page(token):
+    hdr = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex"}
+    if not TOKEN_RE.match(token):
+        return render_template_string(TRIAL_HTML, state="invalid"), 404, hdr
+
+    if request.method == "POST":
+        ip = request.headers.get("X-Real-IP") or request.remote_addr or ""
+
+        def op(d):
+            rec = d.get(token)
+            if not rec or rec.get("used"):
+                return "skip"
+            seconds = int(rec.get("seconds", 3600))
+            user = "trial" + secrets.token_hex(3)
+            password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(12))
+            ok, _msg = create_account(user, password, "all", 0, seconds=seconds)
+            if not ok:
+                return "error"
+            now = int(time.time())
+            rec.update({"used": True, "user": user, "password": password, "ip": ip,
+                        "started": now, "expires": now + seconds})
+            return "ok"
+
+        if _trials_locked(op) == "error":
+            return render_template_string(TRIAL_HTML, state="error"), 500, hdr
+        return redirect(f"/t/{token}")
+
+    rec = _trials_read().get(token)
+    now = int(time.time())
+    if not rec:
+        state = "invalid"
+    elif not rec.get("used"):
+        state = "ready"
+    elif int(rec.get("expires", 0)) > now:
+        state = "active"
+    else:
+        state = "expired"
+    rec = rec or {}
+    left_label = fmt_left(int(rec.get("expires", 0)) - now) if state == "active" else ""
+    dur_label = fmt_dur(int(rec.get("seconds", 3600)))
+    return render_template_string(TRIAL_HTML, state=state, rec=rec, host=proxy_host(),
+                                  ports=get_ports(), left_label=left_label, dur_label=dur_label), 200, hdr
+
+
 if __name__ == "__main__":
     APP.run(host="127.0.0.1", port=int(os.environ.get("PM_WEB_PORT", "8090")))
 PYEOF
@@ -2509,7 +2946,7 @@ def handle(chat_id, text):
     cmd = parts[0].lower()
 
     if cmd == "/start" or cmd == "/help":
-        send(chat_id, "Commands:\n/add user pass [all|squid|dante|3proxy] [days]\n/del user\n/list")
+        send(chat_id, "Commands:\n/add user pass [all|squid|dante|3proxy] [days]\n/del user\n/list\n/trial [30m|2h|1d]")
         return
 
     if cmd == "/add":
@@ -2536,6 +2973,15 @@ def handle(chat_id, text):
         try:
             j = r.json()
             send(chat_id, j.get("message", "done") if j.get("ok") else f"Error: {j.get('error', 'failed')}")
+        except Exception:
+            send(chat_id, "API error")
+        return
+
+    if cmd == "/trial":
+        r = call_api("/api/trial_link", {"duration": "".join(parts[1:]) or "1h"})
+        try:
+            j = r.json()
+            send(chat_id, j["url"] if j.get("ok") else f"Error: {j.get('error', 'failed')}")
         except Exception:
             send(chat_id, "API error")
         return
@@ -2597,6 +3043,7 @@ install_web_tg_manager() {
     pkg_install python3 python3-venv python3-pip nginx
 
     mkdir -p "$WEBMGR_DIR" /var/log/proxymanager
+    ensure_expiry_cron
     write_webmgr_app
     write_tg_bot
 
@@ -2614,7 +3061,10 @@ install_web_tg_manager() {
     fi
     echo -ne "${YELLOW}Web admin password (Enter=auto-generate): ${RESET}"; read -r admin_pass
     [[ -z "$admin_pass" ]] && admin_pass=$(gen_password)
-    if [[ ! "$admin_pass" =~ ^[A-Za-z
+    local pw_re='^[A-Za-z0-9@#$%._-]{4,64}$'
+    if [[ ! "$admin_pass" =~ $pw_re ]]; then
+        log_err "Invalid admin password. Use 4-64 chars: A-Z a-z 0-9 @ # $ % . _ -"
+        press_enter
         return
     fi
     api_token=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 36)
@@ -2708,6 +3158,10 @@ EOF
     rm -f /etc/nginx/sites-enabled/default 2>/dev/null
     nginx_fix_ipv6_listeners
     nginx -t >> "$LOG_DIR/install.log" 2>&1 && systemctl restart nginx >> "$LOG_DIR/install.log" 2>&1
+    if [[ -n "$web_domain" ]]; then
+        echo -ne "${YELLOW}Get a free trusted SSL certificate for $web_domain now? (y/n - DNS must already point here): ${RESET}"; read -r want_ssl
+        if [[ "$want_ssl" =~ ^[Yy]$ ]] && web_panel_ssl_apply "$web_domain" ""; then web_mode=2; fi
+    fi
 
     local tgbot_token allow_chats
     echo -ne "\n${YELLOW}Telegram bot token (Enter to skip bot install): ${RESET}"; read -r tgbot_token
@@ -2756,6 +3210,8 @@ EOF
 
     local shown_host
     shown_host=${web_domain:-$ip}
+    echo "PM_PUBLIC_URL=${proto}://${shown_host}" >> "$WEBMGR_ENV"
+    systemctl restart "$WEBMGR_SVC" >> "$LOG_DIR/install.log" 2>&1
 
     echo -e "\n${GREEN}${BOLD}╔══════════════════════════════════════════════════════╗"
     echo -e "║      WEB/TG ACCOUNT MANAGER INSTALLED               ║"
@@ -2771,6 +3227,86 @@ EOF
         echo -e "║  ${WHITE}TG Service  : ${YELLOW}Not installed${GREEN}"
     fi
     echo -e "╚══════════════════════════════════════════════════════╝${RESET}"
+    press_enter
+}
+
+# Trusted HTTPS (Let's Encrypt) for the web panel domain
+web_panel_ssl_apply() {
+    local domain=$1 email=$2 vps_ip dom_ip
+    domain=$(echo "$domain" | tr '[:upper:]' '[:lower:]' | xargs)
+    [[ -z "$domain" ]] && { log_err "No domain given"; return 1; }
+
+    if [[ -f $CONFIG_FILE ]] && grep -qx "squid_domain=$domain" "$CONFIG_FILE"; then
+        log_err "$domain is already used by the Squid proxy site."
+        log_err "Use a separate subdomain for the panel (e.g. panel.example.com)."
+        return 1
+    fi
+
+    pkg_install nginx certbot python3-certbot-nginx dnsutils
+    vps_ip=$(get_server_ip)
+    dom_ip=$(dig +short "$domain" 2>/dev/null | tail -1)
+    echo -e "  ${CYAN}VPS IP    : ${WHITE}$vps_ip${RESET}"
+    echo -e "  ${CYAN}Domain IP : ${WHITE}${dom_ip:-NOT RESOLVED}${RESET}"
+    if [[ "$dom_ip" != "$vps_ip" ]]; then
+        log_err "DNS for $domain does not point to this VPS yet."
+        echo -e "${CYAN}  Create an A record: $domain -> $vps_ip, wait a few minutes, then retry.${RESET}"
+        return 1
+    fi
+
+    ufw allow 80/tcp  >> "$LOG_DIR/install.log" 2>&1
+    ufw allow 443/tcp >> "$LOG_DIR/install.log" 2>&1
+
+    # Fresh HTTP-only site; certbot adds the 443 block + redirect itself
+    cat > "$WEBMGR_NGINX" <<EOF
+server {
+    listen 80;
+    server_name ${domain};
+    location / {
+        proxy_pass http://127.0.0.1:${WEBMGR_PORT};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    }
+}
+EOF
+    ln -sf "$WEBMGR_NGINX" "$WEBMGR_NGINX_LINK"
+    rm -f /etc/nginx/sites-enabled/default 2>/dev/null
+    nginx_fix_ipv6_listeners
+    if ! nginx -t >> "$LOG_DIR/install.log" 2>&1; then
+        log_err "nginx config test failed - see $LOG_DIR/install.log"
+        return 1
+    fi
+    systemctl restart nginx >> "$LOG_DIR/install.log" 2>&1
+
+    local args="--nginx -d $domain --non-interactive --agree-tos --redirect"
+    if [[ -n "$email" ]]; then args="$args --email $email"; else args="$args --register-unsafely-without-email"; fi
+    log_info "Requesting certificate for $domain ..."
+    # shellcheck disable=SC2086
+    if certbot $args >> "$LOG_DIR/install.log" 2>&1; then
+        log_ok "Trusted SSL certificate installed for $domain"
+        upsert_config "web_domain" "$domain"
+        if [[ -f $WEBMGR_ENV ]]; then
+            sed -i '/^PM_PUBLIC_URL=/d' "$WEBMGR_ENV"
+            echo "PM_PUBLIC_URL=https://$domain" >> "$WEBMGR_ENV"
+            systemctl restart "$WEBMGR_SVC" 2>/dev/null
+        fi
+        echo -e "${GREEN}  Panel URL: https://$domain${RESET}"
+        return 0
+    fi
+    log_err "Certificate request failed. Common causes: DNS not propagated, port 80 blocked in the provider firewall."
+    tail -8 "$LOG_DIR/install.log"
+    return 1
+}
+
+web_panel_ssl() {
+    banner
+    echo -e "${CYAN}${BOLD}[WEB] Enable HTTPS for Web Panel (free SSL)${RESET}\n"
+    local d e cur=""
+    [[ -f $CONFIG_FILE ]] && cur=$(awk -F= '/^web_domain=/{v=$2} END{print v}' "$CONFIG_FILE")
+    echo -ne "${YELLOW}Panel domain${cur:+ (Enter=$cur)} e.g. panel.example.com: ${RESET}"; read -r d
+    d=${d:-$cur}
+    echo -ne "${YELLOW}Email for SSL notices (Enter=skip): ${RESET}"; read -r e
+    web_panel_ssl_apply "$d" "$e"
     press_enter
 }
 
